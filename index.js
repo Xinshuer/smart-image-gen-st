@@ -233,6 +233,10 @@ window.smartImageGen = {
         // v0.11.42 朋友圈/小红书/论坛 **自动刷新** 强制 SFW —— 三大公共 feed 是匿名陌生人/熟人
         // 社交场景，AI 易自发生成 NSFW prompt（看到 worldbook 含 NSFW lore 就把所有 stranger
         // 帖子都往 NSFW 写）。用户操作路径（_user / _command 后缀）保留 NSFW 能力。
+        // v0.11.43 不仅 level=sfw + stripNsfwTokens，还在 intent.tags 注入"穿衣"正向词 —
+        // anime 模型默认 nude 偏见太强，光剥 NSFW token 留下 `1girl, abs, indoor` 仍会出
+        // 裸体；必须显式喂模型 `casual clothing / fully clothed / modest outfit` 才能保证
+        // 出穿衣体（这几个 token 加在 intent.tags 上 → buildPrompt 内自动拼到 positive）。
         //
         // ⚠️ 三类 source 区分：
         //   'xhs' / 'moments' / 'forum'        → 自动刷新陌生帖（force SFW）
@@ -240,7 +244,10 @@ window.smartImageGen = {
         //   'xhs_command' / 'moments_command' / 'forum_command' → AI 命令角色发的（NSFW 可）
         const AUTO_REFRESH_SFW_SOURCES = new Set(['moments', 'xhs', 'forum']);
         if (AUTO_REFRESH_SFW_SOURCES.has(hint.source)) {
-            intent = { level: 'sfw', tags: [] };
+            intent = {
+                level: 'sfw',
+                tags: ['(casual clothing:1.2)', '(fully clothed:1.2)', 'modest outfit', 'normal attire'],
+            };
         }
 
         const contact = resolveContact(picTag, contacts, hint);
