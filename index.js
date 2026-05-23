@@ -230,10 +230,16 @@ window.smartImageGen = {
             tags: [...new Set([...userIntent.tags, ...postIntent.tags])],
         };
 
-        // ⚠️ TODO: 朋友圈暂时强制 SFW。后续支持 NSFW 朋友圈时，**移除下面这个 if 块即可**。
-        // 设计原因：朋友圈是熟人/社交场景，AI 容易在帖子文本里写带性暗示词（"翘臀/暧昧"），
-        // 但用户当前不想朋友圈生成 NSFW 图。其它入口（SMS/XHS/论坛）保留 NSFW 能力。
-        if (hint.source === 'moments') {
+        // v0.11.42 朋友圈/小红书/论坛 **自动刷新** 强制 SFW —— 三大公共 feed 是匿名陌生人/熟人
+        // 社交场景，AI 易自发生成 NSFW prompt（看到 worldbook 含 NSFW lore 就把所有 stranger
+        // 帖子都往 NSFW 写）。用户操作路径（_user / _command 后缀）保留 NSFW 能力。
+        //
+        // ⚠️ 三类 source 区分：
+        //   'xhs' / 'moments' / 'forum'        → 自动刷新陌生帖（force SFW）
+        //   'xhs_user' / 'moments_user' / 'forum_user'       → user 本人发的（NSFW 可）
+        //   'xhs_command' / 'moments_command' / 'forum_command' → AI 命令角色发的（NSFW 可）
+        const AUTO_REFRESH_SFW_SOURCES = new Set(['moments', 'xhs', 'forum']);
+        if (AUTO_REFRESH_SFW_SOURCES.has(hint.source)) {
             intent = { level: 'sfw', tags: [] };
         }
 
