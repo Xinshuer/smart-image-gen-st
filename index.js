@@ -250,6 +250,43 @@ window.smartImageGen = {
             };
         }
 
+        // v0.11.45 ⭐ 主题判定 fallback — 世界观无关版（避免硬编 灵石/丹/符 等修仙词）
+        // 检测 hint.context (=帖子 title+body) 的语义意图：
+        //   A. 自我展示（我穿/OOTD/晒妆/cosplay） — 保留 selfie
+        //   B. 物品/景观/事件聚焦（动词 + 短宾语，subject 不是"我自己"） — 强制 no humans
+        //   C. 第三人称叙事（X骂我/X看我/X罚我，X 是第三方角色） — 禁 selfie 用第三人称
+        //   D. 其他 — 不动
+        const _ctx = (hint.context || '').slice(0, 500); // title + body 截短
+        const _picLow = (picTag || '').toLowerCase();
+        const _hasNoHumansInPic = /no humans|no people/.test(_picLow);
+        const _hasSelfieInPic = /selfie|mirror selfie/.test(_picLow);
+        const _isAutoRefreshFeed = AUTO_REFRESH_SFW_SOURCES.has(hint.source);
+
+        // A. 自我展示 — 通用（任何世界观）
+        const _SELF_DISPLAY_RE = /(?:我穿|我搭|我换|今日穿搭|今日打扮|今天的(?:妆|穿|搭)|OOTD|晒妆|晒新|new outfit|cosplay|我.{0,3}自拍|新发型|理发|换装)/i;
+
+        // B. 物品/景观/事件聚焦 — 通用动词集（不限定具体世界观，含生产/获取/观察/烹饪/制作类动词）
+        //    "我 + 动词 + 名词"（动词重点在"动作对象"而非"我自己"）
+        const _OBJECT_FOCUS_RE = /(?:看到|遇到|见到|发现|捡到|拿到|得到|收到|买到|拍到|淘到|搞到|入手|开箱|拆|晒|做了|做出|画了|画出|带回|尝了|去了|炼出|炼成|制出|制成|造出|写出|缝出|绣出|雕出|煮了|烤了|烤出|烹|泡了|煎了|烹饪|做菜|出炉|捧着|拿着)/;
+        const _OBJECT_NOUN_HINT = /(?:东西|商品|新品|限量|联名|文玩|手办|周边|玩具|包包|鞋|首饰|配饰|食物|料理|菜|甜点|咖啡|风景|奇景|事件|新闻|物件|宝贝)/;
+
+        // C. 第三人称叙事 — 通用敬称/称谓（cross-world）
+        const _NARRATIVE_3RD_RE = /(?:师尊|师父|师兄|师姐|师妹|师弟|师傅|前辈|长老|掌门|老板|领导|总监|总裁|大人|主子|公子|少爷|大佬|某位|某人|那位)(?:.{0,15})(?:骂|打|赏|罚|看|说|让|找|抓|怀疑|训|教|抱|碰)/;
+
+        if (_isAutoRefreshFeed && _ctx && !_hasNoHumansInPic && !_SELF_DISPLAY_RE.test(_ctx)) {
+            const objectFocus = _OBJECT_FOCUS_RE.test(_ctx) && !_NARRATIVE_3RD_RE.test(_ctx);
+            const noun_hint = _OBJECT_NOUN_HINT.test(_ctx);
+            if (objectFocus || noun_hint) {
+                // 焦点在 object / scenery，不在"我" — 强制 no humans
+                intent.tags.push('(no humans:1.5)', '(no people:1.4)', 'still life', 'object focus');
+                console.log('[smart-image-gen v0.11.45] 主题判定为物品/景观聚焦，强制 no humans:', _ctx.slice(0, 60));
+            } else if (_NARRATIVE_3RD_RE.test(_ctx) && _hasSelfieInPic) {
+                // 旁观叙事但 AI 写了 selfie → 矛盾，剥 selfie 加 third person
+                intent.tags.push('(from behind:1.3)', 'third person view', 'no selfie');
+                console.log('[smart-image-gen v0.11.45] 主题判定为旁观叙事，禁 selfie:', _ctx.slice(0, 60));
+            }
+        }
+
         const contact = resolveContact(picTag, contacts, hint);
 
         // v0.10.0 陌生人路径 — contact==null 且 hint.from 有效时触发
