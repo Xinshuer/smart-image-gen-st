@@ -265,43 +265,64 @@ window.smartImageGen = {
         // A. 自我展示 — 通用（任何世界观）
         const _SELF_DISPLAY_RE = /(?:我穿|我搭|我换|今日穿搭|今日打扮|今天的(?:妆|穿|搭)|OOTD|晒妆|晒新|new outfit|cosplay|我.{0,3}自拍|新发型|理发|换装)/i;
 
-        // B. 物品/景观/事件聚焦 — 通用动词集（不限定具体世界观，含生产/获取/观察/烹饪/制作类动词）
-        //    "我 + 动词 + 名词"（动词重点在"动作对象"而非"我自己"）
-        const _OBJECT_FOCUS_RE = /(?:看到|遇到|见到|发现|捡到|拿到|得到|收到|买到|拍到|淘到|搞到|入手|开箱|拆|晒|做了|做出|画了|画出|带回|尝了|去了|炼出|炼成|制出|制成|造出|写出|缝出|绣出|雕出|煮了|烤了|烤出|烹|泡了|煎了|烹饪|做菜|出炉|捧着|拿着)/;
-        const _OBJECT_NOUN_HINT = /(?:东西|商品|新品|限量|联名|文玩|手办|周边|玩具|包包|鞋|首饰|配饰|食物|料理|菜|甜点|咖啡|风景|奇景|事件|新闻|物件|宝贝)/;
+        // B. 物品/景观/事件聚焦 — 通用动词集（不限定具体世界观）
+        //    v0.11.47 加宠物/动物互动动词（偷吃/瘫/趴/躺/睡/爬/蜷/打滚/嚼/咬）+
+        //              商业/价格动词（涨价/打折/降价/卖完/抢光）+ 已有的生产/获取/观察类
+        const _OBJECT_FOCUS_RE = /(?:看到|遇到|见到|发现|捡到|拿到|得到|收到|买到|拍到|淘到|搞到|入手|开箱|拆|晒|做了|做出|画了|画出|带回|尝了|去了|炼出|炼成|制出|制成|造出|写出|缝出|绣出|雕出|煮了|烤了|烤出|烹|泡了|煎了|烹饪|做菜|出炉|捧着|拿着|偷吃|偷喝|偷拿|偷抓|嚼|咬|瘫|趴|躺|睡|爬|蜷|打滚|抱着|揣着|涨价|降价|打折|卖完|抢光|售罄|断货|出价|开盘)/;
+        const _OBJECT_NOUN_HINT = /(?:东西|商品|新品|限量|联名|文玩|手办|周边|玩具|包包|鞋|首饰|配饰|食物|料理|菜|甜点|咖啡|风景|奇景|事件|新闻|物件|宝贝|价格|食堂)/;
+
+        // v0.11.47 加宠物/动物 subject 检测 — "我家/师父的/X 的 + 灵兽/灵狐/猫/狗/狐/兔/兽" 类
+        // 帖子主角是宠物/动物时，pic 应该出动物图不是人形
+        const _PET_SUBJECT_RE = /(?:我家|师父的|师尊的|家里的|这只)\s*[^\s，。]{0,3}(?:灵兽|灵狐|灵鸟|灵鱼|灵猫|灵犬|宠物|小宠|宝贝|猫|狗|狐狸|狐|狼|兔|鸟|雀|鸭|鹅|鱼|龙|凤|麒麟|麟|鹿|熊|虎|豹|蛇|龟|鹰)/;
 
         // C. 第三人称叙事 — 通用敬称/称谓（cross-world）
-        const _NARRATIVE_3RD_RE = /(?:师尊|师父|师兄|师姐|师妹|师弟|师傅|前辈|长老|掌门|老板|领导|总监|总裁|大人|主子|公子|少爷|大佬|某位|某人|那位)(?:.{0,15})(?:骂|打|赏|罚|看|说|让|找|抓|怀疑|训|教|抱|碰)/;
+        const _NARRATIVE_3RD_RE = /(?:师尊|师父|师兄|师姐|师妹|师弟|师傅|前辈|长老|掌门|老板|领导|总监|总裁|大人|主子|公子|少爷|大佬|某位|某人|那位)(?:.{0,15})(?:骂|打|赏|罚|看|说|让|找|抓|怀疑|训|教|抱|碰|揍|训斥|怒|来|去)/;
 
         if (_isAutoRefreshFeed && _ctx && !_SELF_DISPLAY_RE.test(_ctx)) {
-            const objectFocus = _OBJECT_FOCUS_RE.test(_ctx) && !_NARRATIVE_3RD_RE.test(_ctx);
-            const noun_hint = _OBJECT_NOUN_HINT.test(_ctx);
-            if (objectFocus || noun_hint) {
-                // v0.11.46 物品/景观聚焦 — 不仅加 (no humans) negative pressure，
-                // 还要**直接从 aiPrompt 剥光 1girl/1boy/looking at viewer/selfie**。
-                // 之前只加 (no humans:1.5) 但 aiPrompt 里还有 1girl，模型偏 1girl 还是出人。
-                // anime SDXL 见 1girl + no humans 矛盾时通常听 1girl，必须剥源头。
+            const objectFocus = (_OBJECT_FOCUS_RE.test(_ctx) || _OBJECT_NOUN_HINT.test(_ctx)) && !_NARRATIVE_3RD_RE.test(_ctx);
+            const petSubject = _PET_SUBJECT_RE.test(_ctx);
+            if (petSubject) {
+                // v0.11.47 ⭐ 宠物/动物主角 — 强制 no humans + 加动物 booru tag
+                // 防 AI 把"我家灵狐瘫蒲团上"画成 1girl 拟人化兽娘
+                const HUMAN_TAGS_RE = /^(?:1girl|1boy|solo|looking at viewer|selfie|mirror selfie|portrait|kemonomimi|animal ears|fox girl|furry|kemono|cat girl|wolf girl)$/i;
+                aiPrompt = aiPrompt
+                    .split(',')
+                    .map(t => t.trim())
+                    .filter(t => t && !HUMAN_TAGS_RE.test(t))
+                    .join(', ');
+                // 推断动物类（regex match group）
+                const animalMatch = _ctx.match(_PET_SUBJECT_RE);
+                const animalHint = animalMatch ? animalMatch[0].replace(/^(?:我家|师父的|师尊的|家里的|这只)\s*/, '') : 'animal';
+                const animalToken = /狐/.test(animalHint) ? 'fox' : /猫/.test(animalHint) ? 'cat' : /狗|犬/.test(animalHint) ? 'dog' : /鸟|雀/.test(animalHint) ? 'bird' : /兔/.test(animalHint) ? 'rabbit' : /龙/.test(animalHint) ? 'dragon' : /蛇/.test(animalHint) ? 'snake' : /龟/.test(animalHint) ? 'turtle' : 'animal';
+                intent = {
+                    level: 'sfw',
+                    tags: ['(no humans:1.5)', '(no people:1.4)', `(${animalToken}:1.4)`, 'animal focus', 'full body shot', 'realistic animal'],
+                };
+                console.log(`[smart-image-gen v0.11.47] 宠物主角检测: ${animalHint} → ${animalToken}, 强制 no humans + animal focus`);
+            } else if (objectFocus) {
+                // v0.11.46/47 物品/景观聚焦 — 剥光 aiPrompt 人物 tag
                 const HUMAN_TAGS_RE = /^(?:1girl|1boy|solo|looking at viewer|selfie|mirror selfie|portrait|looking down|looking up|looking away|looking at another)$/i;
                 aiPrompt = aiPrompt
                     .split(',')
                     .map(t => t.trim())
                     .filter(t => t && !HUMAN_TAGS_RE.test(t))
                     .join(', ');
-                // 同时剥 casual clothing 类（auto-refresh SFW v0.11.43 加的，物品图不需要）
                 intent = {
                     level: 'sfw',
                     tags: ['(no humans:1.5)', '(no people:1.4)', 'still life', 'object focus', 'no characters'],
                 };
-                console.log('[smart-image-gen v0.11.46] 主题判定为物品/景观聚焦，剥 aiPrompt 人物 tag + 强制 no humans:', _ctx.slice(0, 60));
-            } else if (_NARRATIVE_3RD_RE.test(_ctx) && _hasSelfieInPic) {
-                // 旁观叙事但 AI 写了 selfie → 矛盾，从 aiPrompt 剥光 selfie 类 + 加 from behind
+                console.log('[smart-image-gen v0.11.47] 物品/景观聚焦，剥 aiPrompt + 强制 no humans:', _ctx.slice(0, 60));
+            } else if (_NARRATIVE_3RD_RE.test(_ctx)) {
+                // v0.11.47 第三人称叙事 — 无条件触发（之前需 _hasSelfieInPic 太严）
+                // 主角是别人（师姐/老板/某人），pic 应该是 action shot from third person，不是 selfie portrait
+                const STRIP_RE = /^(?:selfie|mirror selfie|looking at viewer|holding phone|posing for camera|smiling at viewer)$/i;
                 aiPrompt = aiPrompt
                     .split(',')
                     .map(t => t.trim())
-                    .filter(t => t && !/^(?:selfie|mirror selfie|looking at viewer|holding phone)$/i.test(t))
+                    .filter(t => t && !STRIP_RE.test(t))
                     .join(', ');
-                intent.tags.push('(from behind:1.3)', 'third person view');
-                console.log('[smart-image-gen v0.11.46] 主题判定为旁观叙事，剥 aiPrompt 的 selfie tag:', _ctx.slice(0, 60));
+                intent.tags.push('(third person view:1.3)', '(from side:1.2)', 'action shot', 'dynamic pose');
+                console.log('[smart-image-gen v0.11.47] 第三人称叙事，剥 selfie + 加 action shot:', _ctx.slice(0, 60));
             }
         }
 
