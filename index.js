@@ -216,7 +216,7 @@ window.smartImageGen = {
     async generateFromPicTag(picTag, { contacts = [], hint = {} } = {}) {
         const m = picTag.match(/<pic[^>]*\sprompt="([^"]*)"/);
         if (!m) throw new Error('Invalid pic tag');
-        const aiPrompt = m[1];
+        let aiPrompt = m[1];  // v0.11.46 改 const→let，物品聚焦时要剥 1girl 类 tag
 
         const ctx = getContext();
         // v0.8.3: 多消息上下文识别（最近 3 条用户消息）
@@ -273,17 +273,35 @@ window.smartImageGen = {
         // C. 第三人称叙事 — 通用敬称/称谓（cross-world）
         const _NARRATIVE_3RD_RE = /(?:师尊|师父|师兄|师姐|师妹|师弟|师傅|前辈|长老|掌门|老板|领导|总监|总裁|大人|主子|公子|少爷|大佬|某位|某人|那位)(?:.{0,15})(?:骂|打|赏|罚|看|说|让|找|抓|怀疑|训|教|抱|碰)/;
 
-        if (_isAutoRefreshFeed && _ctx && !_hasNoHumansInPic && !_SELF_DISPLAY_RE.test(_ctx)) {
+        if (_isAutoRefreshFeed && _ctx && !_SELF_DISPLAY_RE.test(_ctx)) {
             const objectFocus = _OBJECT_FOCUS_RE.test(_ctx) && !_NARRATIVE_3RD_RE.test(_ctx);
             const noun_hint = _OBJECT_NOUN_HINT.test(_ctx);
             if (objectFocus || noun_hint) {
-                // 焦点在 object / scenery，不在"我" — 强制 no humans
-                intent.tags.push('(no humans:1.5)', '(no people:1.4)', 'still life', 'object focus');
-                console.log('[smart-image-gen v0.11.45] 主题判定为物品/景观聚焦，强制 no humans:', _ctx.slice(0, 60));
+                // v0.11.46 物品/景观聚焦 — 不仅加 (no humans) negative pressure，
+                // 还要**直接从 aiPrompt 剥光 1girl/1boy/looking at viewer/selfie**。
+                // 之前只加 (no humans:1.5) 但 aiPrompt 里还有 1girl，模型偏 1girl 还是出人。
+                // anime SDXL 见 1girl + no humans 矛盾时通常听 1girl，必须剥源头。
+                const HUMAN_TAGS_RE = /^(?:1girl|1boy|solo|looking at viewer|selfie|mirror selfie|portrait|looking down|looking up|looking away|looking at another)$/i;
+                aiPrompt = aiPrompt
+                    .split(',')
+                    .map(t => t.trim())
+                    .filter(t => t && !HUMAN_TAGS_RE.test(t))
+                    .join(', ');
+                // 同时剥 casual clothing 类（auto-refresh SFW v0.11.43 加的，物品图不需要）
+                intent = {
+                    level: 'sfw',
+                    tags: ['(no humans:1.5)', '(no people:1.4)', 'still life', 'object focus', 'no characters'],
+                };
+                console.log('[smart-image-gen v0.11.46] 主题判定为物品/景观聚焦，剥 aiPrompt 人物 tag + 强制 no humans:', _ctx.slice(0, 60));
             } else if (_NARRATIVE_3RD_RE.test(_ctx) && _hasSelfieInPic) {
-                // 旁观叙事但 AI 写了 selfie → 矛盾，剥 selfie 加 third person
-                intent.tags.push('(from behind:1.3)', 'third person view', 'no selfie');
-                console.log('[smart-image-gen v0.11.45] 主题判定为旁观叙事，禁 selfie:', _ctx.slice(0, 60));
+                // 旁观叙事但 AI 写了 selfie → 矛盾，从 aiPrompt 剥光 selfie 类 + 加 from behind
+                aiPrompt = aiPrompt
+                    .split(',')
+                    .map(t => t.trim())
+                    .filter(t => t && !/^(?:selfie|mirror selfie|looking at viewer|holding phone)$/i.test(t))
+                    .join(', ');
+                intent.tags.push('(from behind:1.3)', 'third person view');
+                console.log('[smart-image-gen v0.11.46] 主题判定为旁观叙事，剥 aiPrompt 的 selfie tag:', _ctx.slice(0, 60));
             }
         }
 
