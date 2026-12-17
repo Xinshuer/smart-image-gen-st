@@ -618,7 +618,10 @@ window.smartImageGen = {
         const baseUrl = await ensureComfy();
         const bridge = new ComfyUIBridge({ baseUrl });
 
-        if (isSentenceModel(model)) {
+        // 卡里有她的画图条目：不管真人模型还是动漫模型，都按条目画（长相、年龄、平时那一身衣服）。
+        // 原来只有真人模型走这条路，动漫模型走的是老办法（只拿外貌 tag 拼，不带衣服、不带年龄），
+        // 抽出来的形象是光着的、身材也跟卡里写的对不上（12-17 用户在手机上用动漫模型抽形象发现的）。
+        if (isSentenceModel(model) || cardWho) {
             const b = cardWho
                 ? composeScene({ who: cardWho, also: null, man: null, level: 'sfw', wear: Object.values(cardWho.outfits)[0] || '', wear2: '', scene: DIRECT_SCENE, caption: DIRECT_CAPTION }, model)
                 : composePlainSentence({ tags: 'upper body, looking at viewer, light smile, plain background, soft lighting', people: [anchorSdPrompt || anchorPrompt], model, level: 'sfw' });
@@ -626,7 +629,7 @@ window.smartImageGen = {
             const out = await bridge.generate({
                 model, positive: b.positive, negative: b.negative, width: b.width, height: b.height, steps: b.steps, cfg: b.cfg,
                 sampler: b.sampler, scheduler: b.scheduler, seed: existingSeed, denoise: 1.0,
-                pathContext: { worldbookName: _c?.bookName || '', characterName, category: 'ref' }, lorasApplied: [],
+                pathContext: { worldbookName: _c?.bookName || '', characterName, category: 'ref' }, lorasApplied: b.lorasApplied || [],
             });
             return { imageUrl: out.imageUrl, seed: out.seed };
         }
@@ -746,6 +749,13 @@ async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw }) {
     if (forceSfw) tags = tags.split(', ').filter(t => !PHONE_EXPLICIT.test(t) && !PHONE_SUGGESTIVE.test(t)).join(', ');
     const nude = !forceSfw && /(?<![a-z])(completely nude|nude|naked)(?![a-z])/.test(tags);
     const wear = nude ? 'completely nude' : (outfit ? who.outfits[outfit] : '');
+    // 画面要露出下身、她身上又穿着内裤（或者连体的泳衣、连裤袜）：聊天模型没写这件怎么处理时，补上"拨到一边"。
+    // 不补的话"穿着丁字裤"和"露出小穴"一起给模型，十个模型里六个照样把内裤画在上面（12-17 把模型全跑一遍时发现的）。
+    if (!forceSfw && !nude && /(?<![a-z])(pussy|spread pussy|anus|vaginal|anal|cumdrip|cum in pussy)(?![a-z])/.test(tags)
+        && !/(?<![a-z])(no panties|panties aside|panty pull|panties pull|pantyhose pull|bottomless|clothing aside|thong aside|swimsuit aside|leotard aside|torn pantyhose|torn clothes)(?![a-z])/.test(tags)) {
+        if (/(?<![a-z])(leotard|swimsuit|one-piece|bodysuit|pantyhose)(?![a-z])/.test(wear)) tags = `${tags}, clothing aside`;
+        else if (/(?<![a-z])(panties|thong|g-string|panty|briefs|bikini)(?![a-z])/.test(wear)) tags = `${tags}, panties aside`;
+    }
 
     const all = `${wear}, ${tags}`;
     const level = forceSfw ? 'sfw' : PHONE_EXPLICIT.test(all) ? 'explicit' : PHONE_SUGGESTIVE.test(all) ? 'suggestive' : 'sfw';
