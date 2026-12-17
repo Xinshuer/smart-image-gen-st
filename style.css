@@ -13,3 +13,55 @@
     border-radius: 4px;
     font-size: 12px;
 }
+
+.sig_draw.sig_busy {
+    opacity: 1;
+    pointer-events: none;
+}
+
+#sig_settings small {
+    display: block;
+    margin-top: 6px;
+    opacity: 0.8;
+}
+
+#sig_settings label {
+    margin-top: 6px;
+}
+
+/* v0.16.0 直接画人物 */
+#sig_settings #sig_dc_row { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--SmartThemeBorderColor, #555); }
+#sig_settings #sig_dc_row select { flex: 1 1 45%; min-width: 0; }
+#sig_settings #sig_dc_preview img { max-width: 100%; max-height: 420px; border-radius: 6px; margin-top: 6px; display: block; }
+
+/* 设置面板里的按钮：文字不折行（窄屏上会被挤成一个字一行） */
+#sig_settings .menu_button { white-space: nowrap; width: auto; min-width: max-content; padding-left: 12px; padding-right: 12px; }
+#sig_settings .flex-container { flex-wrap: wrap; gap: 6px; }
+
+/* v0.17.0 清图 */
+#sig_settings #sig_clean_row { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--SmartThemeBorderColor, #555); }
+#sig_settings #sig_pose_url { flex: 1 1 60%; min-width: 0; }
+#sig_settings #sig_dc_pose { margin-top: 6px; }
+
+/* v0.17.0 楼层上的调色板按钮：常驻在"…"左边 */
+.mes_buttons > .sig_draw { display: inline-flex; align-items: center; justify-content: center; opacity: 0.6; }
+.mes_buttons > .sig_draw:hover { opacity: 1; }
+
+/* 手机、平板：好点一些 */
+@media (max-width: 768px), (pointer: coarse) {
+    /* 调色板按钮的可点范围加大（负外边距抵掉，不挤别的图标） */
+    .mes_buttons > .sig_draw { padding: 9px 10px; margin: -9px 2px -9px -6px; font-size: 1.15em; opacity: 0.75; }
+    #sig_settings .menu_button { min-height: 40px; display: inline-flex; align-items: center; justify-content: center; font-size: 15px; }
+    #sig_settings select.text_pole, #sig_settings input.text_pole { min-height: 40px; font-size: 16px; }
+    #sig_settings input[type="checkbox"] { width: 20px; height: 20px; flex: 0 0 20px; }
+    #sig_settings .checkbox_label { gap: 10px; padding: 6px 0; align-items: center; }
+    #sig_settings small { font-size: 13px; line-height: 1.5; }
+    #sig_settings #sig_dc_row select { flex: 1 1 100%; }
+}
+
+/* 清图确认弹窗：手机上把"清空/取消"两个按钮放大、拉开（只管这个弹窗） */
+.sig-confirm { text-align: left; line-height: 1.7; }
+@media (max-width: 768px), (pointer: coarse) {
+    dialog:has(.sig-confirm) .popup-controls { gap: 16px; }
+    dialog:has(.sig-confirm) .popup-controls .menu_button { min-height: 44px; min-width: 96px; font-size: 16px; }
+}

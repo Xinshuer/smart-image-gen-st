@@ -14,12 +14,25 @@
 
 import { extension_settings, getContext } from '../../../extensions.js';
 import { eventSource, event_types, saveSettingsDebounced, updateMessageBlock } from '../../../../script.js';
+// 整个模块引进来，用里面新旧版本不一定都有的导出（appendMediaToMessage、ensureMessageMediaIsArray）
+import * as ST from '../../../../script.js';
+import * as stUtils from '../../../utils.js';
 
 import { classifyMessage, isNSFW } from './lib/nsfw-classifier.js';
 import { buildPrompt, buildReferencePrompt, buildReferencePromptFull, buildGroupPrompt, extractCoreAppearance, detectStrangerKind, extractStrangerCore } from './lib/prompt-builder.js';
 import { resolveContact, getAnchorBundle } from './lib/character-anchor.js';
 import { ComfyUIBridge } from './lib/comfyui-bridge.js';
 import { isDMD2Model } from './lib/lora-matcher.js';
+import { matchPosePreset } from './lib/pose-presets.js';
+import { workflowTemplates } from './lib/workflows.js';
+import { loadAnchors, invalidateAnchors, findMentioned, currentBookName } from './lib/card-anchors.js';
+import { buildSceneRequest, parseSceneReply, fallbackScene, cleanMessageText, cleanTags, cleanCaption } from './lib/scene-llm.js';
+import { composeScene, raceInfo } from './lib/scene-compose.js';
+import { isSentenceModel, composePlainSentence } from './lib/scene-sentence.js';
+import { buildWearing, recordWear, latestWear, pruneWear } from './lib/wear-state.js';
+import { poseToolUrl, poseList, poseGet, poseMenuText, poseMatch, picGuide } from './lib/pose-tool.js';
+import { matchOutfit, splitTags } from './lib/outfit-match.js';
+import { HOSTS } from './lib/hosts.js';
 
 const EXT = 'smart-image-gen';
 
@@ -27,10 +40,44 @@ const defaults = {
     enabled: true,
     backend: 'comfyui',
     comfyuiUrl: 'http://127.0.0.1:8188',
-    fallbackModel: 'pony',
+    fallbackModel: 'nova_orange_xl',
+    // v0.14.0 按需画图（点楼层上的调色板按钮才画，平时聊天不带任何画图提示词）
+    model: '',              // 0.14 的单一模型设置，0.15 起只在头一回用来给 animeModel 定初值
+    // v0.15.0 画风分流：动漫 = 所有人都走 animeModel；真人 = 亚裔走 realAsianModel，其他族裔走 realWestModel
+    style: 'anime',         // anime | real
+    animeModel: '',
+    realAsianModel: 'jade_moss',      // 0.16 起默认用读句子的两个 MOSS 模型；老的 asian_realism / lustify_v8 还能选
+    realWestModel: 'gonzalomo_moss',
+    realRoute: 'auto',      // 真人画风下谁用哪个模型：auto 按人物族裔分 / asian 全用亚裔模型 / west 全用欧美模型
+    realAsianElderWest: false, // 真人画风下，33 岁以上的亚裔人物改用欧美模型（亚裔模型画不出熟妇脸）
+    saveLocal: true,        // 画好的图转存进酒馆（关掉只留 ComfyUI 的链接，ComfyUI 清图后会裂）
     forceNsfwForExplicit: true,
     insertMode: 'replace', // replace | inline | new
+    // v0.12.0 姿势 ControlNet：聊天检测到姿势关键词 → 用 OpenPose 骨架锁定体位。
+    poseControl: true,      // 关掉则完全走原 txt2img
+    poseStrength: 0.85,     // ControlNet 强度（0.6 松/0.95 硬锁）
+    poseUseNohead: true,    // 用去头骨架，脸不被姿势锁定（留给角色锚/模型）
 };
+
+// v0.12.0 统一构造 poseControl 参数：检测姿势预设 → { image, strength, endPercent, preset }。
+// 未启用 / 未命中返回 null（bridge 会走原 txt2img）。命中时把预设 booru tags 并入 intent.tags、
+// 并返回预设画布尺寸供覆盖 latent（骨架 AR 必须与出图 AR 一致，否则姿势被拉伸）。
+function resolvePose(userText, intent, s) {
+    if (!s.poseControl) return null;
+    const preset = matchPosePreset(userText);
+    if (!preset) return null;
+    if (intent && Array.isArray(intent.tags)) {
+        for (const t of preset.tags) if (!intent.tags.includes(t)) intent.tags.push(t);
+    }
+    return {
+        preset: preset.name,
+        image: s.poseUseNohead ? preset.nohead : preset.file,
+        strength: s.poseStrength,
+        endPercent: 0.9,
+        width: preset.width,
+        height: preset.height,
+    };
+}
 
 $(function () {
     if (!extension_settings[EXT]) extension_settings[EXT] = structuredClone(defaults);
@@ -38,8 +85,16 @@ $(function () {
         if (extension_settings[EXT][k] === undefined) extension_settings[EXT][k] = defaults[k];
     }
 
+    // 旧版默认值 'pony' 早就没有对应的工作流了
+    if (!workflowTemplates[extension_settings[EXT].fallbackModel]) extension_settings[EXT].fallbackModel = defaults.fallbackModel;
+
     injectMenuButton();
+    injectSettingsPanel();
+    injectMessageButton();
     eventSource.on(event_types.MESSAGE_RECEIVED, onMessageReceived);
+    if (event_types.WORLDINFO_UPDATED) eventSource.on(event_types.WORLDINFO_UPDATED, invalidateAnchors);
+    if (event_types.CHAT_CHANGED) eventSource.on(event_types.CHAT_CHANGED, () => { invalidateAnchors(); refreshCardInfo(); setTimeout(() => pruneDeadMedia().catch(() => {}), 1500); });
+    ensureComfy().catch(() => {});
 
     console.log(`[${EXT}] loaded`);
 });
@@ -49,14 +104,15 @@ function injectMenuButton() {
     $('#extensionsMenu').append(`
         <div id="smart-image-gen-menu-btn" class="list-group-item flex-container flexGap5">
             <div class="fa-solid fa-images"></div>
-            <span>Smart Image Gen</span>
+            <span>画最后一楼</span>
         </div>
     `);
     $('#smart-image-gen-menu-btn').on('click', () => {
-        const s = extension_settings[EXT];
-        s.enabled = !s.enabled;
-        saveSettingsDebounced();
-        toastr.info(`Smart Image Gen ${s.enabled ? '已启用' : '已禁用'}`);
+        const chat = getContext().chat || [];
+        for (let i = chat.length - 1; i >= 0; i--) {
+            if (!chat[i].is_user && !chat[i].is_system) return void drawMessage(i);
+        }
+        toastr.info('还没有可以画的楼层');
     });
 }
 
@@ -88,13 +144,17 @@ async function onMessageReceived() {
     const userText = getRecentUserContext(ctx.chat, 3);
     const intent = classifyMessage(userText);
 
+    // v0.12.0 姿势预设检测（会把预设 tags 并入 intent.tags；null = 不用骨架）
+    const pose = resolvePose(userText, intent, s);
+    if (pose) toastr.info(`姿势骨架：${pose.preset}`, 'ControlNet', { timeOut: 3000 });
+
     if (intent.level === 'explicit') {
         toastr.info(`检测到 NSFW 意图：${intent.tags.slice(0, 3).join(', ')}`);
     }
 
     const contacts = window.smartPhone?.getContacts?.() || [];
     const model = window.smartPhone?.getCurrentModel?.() || s.fallbackModel;
-    const baseUrl = window.smartPhone?.getComfyuiUrl?.() || s.comfyuiUrl;
+    const baseUrl = await ensureComfy();
     const bridge = new ComfyUIBridge({ baseUrl });
 
     for (const m of picMatches) {
@@ -129,8 +189,9 @@ async function onMessageReceived() {
                 model,
                 positive: built.positive,
                 negative: built.negative,
-                width: built.width,
-                height: built.height,
+                // v0.12.0 有骨架时用预设画布尺寸（AR 必须与骨架一致，否则姿势被拉伸）
+                width: pose ? pose.width : built.width,
+                height: pose ? pose.height : built.height,
                 steps: built.steps,
                 cfg: built.cfg,
                 sampler: built.sampler,
@@ -140,6 +201,7 @@ async function onMessageReceived() {
                 // v0.11.16 本地组织：散文 pic tag 路径 → worldbook/character/inline/
                 pathContext: { worldbookName: contact?.bookName, characterName: contact?.name, category: 'inline' },
                 lorasApplied: built.lorasApplied, // v0.11.19 触发式 LoRA
+                poseControl: pose, // v0.12.0 姿势 ControlNet（null 时走原 txt2img）
             });
 
             // Replace tag with <img>
@@ -263,7 +325,7 @@ window.smartImageGen = {
         const _isAutoRefreshFeed = AUTO_REFRESH_SFW_SOURCES.has(hint.source);
 
         // A. 自我展示 — 通用（任何世界观）
-        const _SELF_DISPLAY_RE = /(?:我穿|我搭|我换|今日穿搭|今日打扮|今天的(?:妆|穿|搭)|OOTD|晒妆|晒新|new outfit|cosplay|我.{0,3}自拍|新发型|理发|换装)/i;
+        const _SELF_DISPLAY_RE = /(?:我穿|我搭|我换|今日穿搭|今日打扮|今天的(?:妆|穿|搭)|OOTD|晒妆|晒新|new outfit|cosplay|我.{0,3}自拍|新发型|理发|换装|穿这身|这一?身|穿上|试穿|改短|校服|制服|泳装|礼服|旗袍|新裙|新衣|开播|直播间)/i;
 
         // B. 物品/景观/事件聚焦 — 通用动词集（不限定具体世界观）
         //    v0.11.47 加宠物/动物互动动词（偷吃/瘫/趴/躺/睡/爬/蜷/打滚/嚼/咬）+
@@ -354,9 +416,34 @@ window.smartImageGen = {
 
         const anchor = getAnchorBundle(contact);
 
-        const model = window.smartPhone?.getCurrentModel?.() || extension_settings[EXT].fallbackModel;
-        const baseUrl = window.smartPhone?.getComfyuiUrl?.() || extension_settings[EXT].comfyuiUrl;
+        const _noPeople = intent.tags.some(t => /no humans|no people|object focus|animal focus/.test(t)) || /no humans|no people/.test(aiPrompt.toLowerCase());
+        // v0.17 卡里有"画图·人名"条目的联系人：长相、衣着用条目里的，认她现在穿哪一身衣服，按选的模型（含真人）出图
+        if (contact && !_noPeople) {
+            const viaCard = await phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw: AUTO_REFRESH_SFW_SOURCES.has(hint.source) });
+            if (viaCard) return viaCard;
+        }
+
+        const model = phoneModel(null, /blonde|caucasian|european|american|latina|dark skin|dark-skinned|black skin/i.test(`${aiPrompt}, ${anchor.prompt || ''}`));
+        const baseUrl = await ensureComfy();
         const bridge = new ComfyUIBridge({ baseUrl });
+
+        // 选了读句子的真人模型：没有画图条目的人（陌生网友、路人）、物品、风景，拼一段通用的句子
+        if (isSentenceModel(model)) {
+            const plainBuilt = composePlainSentence({
+                tags: _noPeople ? aiPrompt : `${aiPrompt}, ${intent.level === 'sfw' ? 'fully clothed' : ''}`,
+                people: _noPeople ? [] : [anchor.prompt || strangerCore || ''],
+                model, level: intent.level, noHumans: _noPeople,
+            });
+            const _cat = ({ sms: 'sms', group: 'group', moments: 'moments', forum: 'forum', xhs: 'xhs' })[hint.source] || 'misc';
+            const { imageUrl: plainUrl } = await bridge.generate({
+                model, positive: plainBuilt.positive, negative: plainBuilt.negative, width: plainBuilt.width, height: plainBuilt.height,
+                steps: plainBuilt.steps, cfg: plainBuilt.cfg, sampler: plainBuilt.sampler, scheduler: plainBuilt.scheduler,
+                seed: null, denoise: 1.0,
+                pathContext: { worldbookName: contact?.bookName || (strangerCore ? 'strangers' : ''), characterName: contact?.name || hint.from || '', category: _cat },
+                lorasApplied: [],
+            });
+            return plainUrl;
+        }
 
         // Use full SD anchor whenever locked + has sdPrompt (NSFW path included).
         // Safety relies on Fix 4 — sdPrompt template no longer carries scene/composition/style
@@ -365,6 +452,13 @@ window.smartImageGen = {
         // v0.10.0 陌生人 core 走 characterAnchor 路径（已有加权处理，不双重加权）
         // 无 contact 但有 strangerCore 时用 stranger.core 替代 anchor.prompt
         const effectiveAnchor = anchor.prompt || strangerCore;
+
+        // v0.12.0 姿势预设检测 — 跳过 no-humans（物品/宠物）与自动刷新 SFW feed
+        const _noHumans = intent.tags.some(t => /no humans|no people|object focus|animal focus/.test(t));
+        const pose = (_noHumans || AUTO_REFRESH_SFW_SOURCES.has(hint.source))
+            ? null : resolvePose(userText, intent, extension_settings[EXT]);
+        if (pose) toastr.info(`姿势骨架：${pose.preset}`, 'ControlNet', { timeOut: 3000 });
+
         const built = buildPrompt({
             aiPrompt,
             characterAnchor: effectiveAnchor,
@@ -401,8 +495,8 @@ window.smartImageGen = {
             model,
             positive: built.positive,
             negative: built.negative,
-            width: built.width,
-            height: built.height,
+            width: pose ? pose.width : built.width,
+            height: pose ? pose.height : built.height,
             steps: built.steps,
             cfg: built.cfg,
             sampler: built.sampler,
@@ -411,6 +505,7 @@ window.smartImageGen = {
             denoise: 1.0,
             pathContext: { worldbookName: _worldbook, characterName: _charName, category: _categoryFromSource },
             lorasApplied: built.lorasApplied, // v0.11.19 触发式 LoRA
+            poseControl: pose, // v0.12.0 姿势 ControlNet
         });
         return imageUrl;
     },
@@ -465,9 +560,19 @@ window.smartImageGen = {
             tags: [...new Set([...userIntent.tags, ...postIntent.tags])],
         };
 
-        const model = window.smartPhone?.getCurrentModel?.() || extension_settings[EXT].fallbackModel;
-        const baseUrl = window.smartPhone?.getComfyuiUrl?.() || extension_settings[EXT].comfyuiUrl;
+        const model = phoneModel(null);
+        const baseUrl = await ensureComfy();
         const bridge = new ComfyUIBridge({ baseUrl });
+
+        if (isSentenceModel(model)) {
+            const g = composePlainSentence({ tags: aiPrompt, people: memberCoreList.map(m => m.core), model, level: intent.level });
+            const { imageUrl: gUrl } = await bridge.generate({
+                model, positive: g.positive, negative: g.negative, width: g.width, height: g.height, steps: g.steps, cfg: g.cfg,
+                sampler: g.sampler, scheduler: g.scheduler, seed: null, denoise: 1.0,
+                pathContext: { worldbookName: '', characterName: subjects.join('+').slice(0, 60), category: 'group_photo' }, lorasApplied: [],
+            });
+            return gUrl;
+        }
 
         // 性别推测：从所有 member core 里看 1boy/1girl 比例
         // 简化版：默认 all_female (后续可由 anchor 标志位指定)
@@ -506,9 +611,25 @@ window.smartImageGen = {
 
     /** Called by smart-phone settings to make a per-character reference image */
     async generateReferenceImage({ characterName, anchorPrompt, anchorSdPrompt = '', existingSeed = null }) {
-        const model = window.smartPhone?.getCurrentModel?.() || extension_settings[EXT].fallbackModel;
-        const baseUrl = window.smartPhone?.getComfyuiUrl?.() || extension_settings[EXT].comfyuiUrl;
+        // 卡里有她的画图条目时，人设图也按条目画（长相、年龄、族裔、平时那一身衣服），真人模型按族裔分
+        let cardWho = null;
+        try { cardWho = findWoman(await loadAnchors(), characterName); } catch { /* 没有世界书 */ }
+        const model = phoneModel(cardWho, /blonde|caucasian|european|american|latina|dark skin/i.test(anchorPrompt || ''));
+        const baseUrl = await ensureComfy();
         const bridge = new ComfyUIBridge({ baseUrl });
+
+        if (isSentenceModel(model)) {
+            const b = cardWho
+                ? composeScene({ who: cardWho, also: null, man: null, level: 'sfw', wear: Object.values(cardWho.outfits)[0] || '', wear2: '', scene: DIRECT_SCENE, caption: DIRECT_CAPTION }, model)
+                : composePlainSentence({ tags: 'upper body, looking at viewer, light smile, plain background, soft lighting', people: [anchorSdPrompt || anchorPrompt], model, level: 'sfw' });
+            const _c = window.smartPhone?.findContact?.(characterName);
+            const out = await bridge.generate({
+                model, positive: b.positive, negative: b.negative, width: b.width, height: b.height, steps: b.steps, cfg: b.cfg,
+                sampler: b.sampler, scheduler: b.scheduler, seed: existingSeed, denoise: 1.0,
+                pathContext: { worldbookName: _c?.bookName || '', characterName, category: 'ref' }, lorasApplied: [],
+            });
+            return { imageUrl: out.imageUrl, seed: out.seed };
+        }
 
         // If a full SD prompt was generated by ✨ AI, use it directly (skip prefix assembly)
         // Otherwise fall back to building from appearance tags
@@ -537,4 +658,1009 @@ window.smartImageGen = {
     },
 
     classifyIntent: classifyMessage,
+
+    /** smart-phone 里换了生图模型：这边的画风跟着走（聊天楼层上的调色板按钮也用同一套）。 */
+    onPhoneModel(model) {
+        const s = sigSettings();
+        if (model === REAL_AUTO) s.style = 'real';
+        else if (ANIME_MODELS.includes(model)) { s.style = 'anime'; s.animeModel = model; }
+        else return;
+        saveSettingsDebounced();
+        $('#sig_style').val(s.style).trigger('change');
+        $('#sig_anime_model').val(s.animeModel);
+    },
 };
+
+// ── 手机插件（smart-phone）里的配图：卡里有画图条目的人 ──
+
+const REAL_AUTO = 'real_auto';
+const PHONE_EXPLICIT = /(?<![a-z])(nipples?|pussy|penis|sex|vaginal|anal|fellatio|paizuri|handjob|footjob|cum|nude|naked|topless|bottomless|breasts out|spread pussy|masturbation|fingering|cunnilingus|areolae?)(?![a-z])/;
+const PHONE_SUGGESTIVE = /(?<![a-z])(panties|bra|lingerie|underwear|cleavage|see-through|skirt lift|shirt lift|dress lift|undressing|bikini|swimsuit|towel|ass focus|cameltoe|nightgown|garter belt|thong|babydoll|negligee|naked apron|bathing|showering)(?![a-z])/;
+
+/** smart-phone 里选的模型实际用哪个。选的是"真人（自动）"时：有画图条目的按族裔分，没有的看着像不像欧美人。 */
+function phoneModel(who = null, looksWestern = false) {
+    const s = sigSettings();
+    const pm = window.smartPhone?.getCurrentModel?.();
+    const ok = (id, fb) => (workflowTemplates[id] ? id : fb);
+    if (pm === REAL_AUTO) return who ? realModelFor(raceInfo(who.race).asian, who.age || 0) : realModelFor(!looksWestern);
+    return ok(pm, ok(s.fallbackModel, 'nova_orange_xl'));
+}
+
+/** 用户最近在手机里发的那句话（聊天记录里那一楼是一长段指令，真话夹在"=== user 消息 ==="中间）。 */
+function latestPhoneUserText() {
+    const chat = getContext().chat || [];
+    for (let i = chat.length - 1; i >= 0 && i >= chat.length - 6; i--) {
+        const m = chat[i];
+        if (!m?.is_user) continue;
+        const hit = String(m.mes || '').match(/===\s*user\s*消息\s*===\s*([\s\S]*?)\s*===\s*完\s*===/);
+        return hit ? hit[1].slice(0, 300) : '';
+    }
+    return '';
+}
+
+// 手机里每个人现在穿哪一套：记在这个聊天的 metadata 里（每出一张认出了衣着的图就更新）
+function phoneWearGet(name) {
+    return getContext().chatMetadata?.sig_wear_phone?.[name] || null;
+}
+
+function phoneWearSet(name, outfit) {
+    const ctx = getContext();
+    const meta = ctx.chatMetadata;
+    if (!meta) return;
+    if (!meta.sig_wear_phone || typeof meta.sig_wear_phone !== 'object') meta.sig_wear_phone = {};
+    if (meta.sig_wear_phone[name]?.outfit === outfit) return;
+    meta.sig_wear_phone[name] = { outfit, at: Date.now() };
+    (ctx.saveMetadataDebounced || ctx.saveMetadata)?.();
+}
+
+/**
+ * 手机里某个联系人发的图，卡里有她的画图条目：长相和衣着用条目的，聊天模型写的 tag 当画面。
+ * 她穿哪一套：pic 标签上的 outfit 属性 → 没写、tag 里也没写别的衣服，就接着穿上回记下的那一套 → 都没有就平时那一身衣服。
+ * @returns {Promise<string|null>} 图的地址；卡里没有这个人返回 null（调用方走老路）
+ */
+async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw }) {
+    let who = null;
+    try { who = findWoman(await loadAnchors(), contact.name); } catch { return null; }
+    if (!who) return null;
+
+    const raw = String(aiPrompt || '').toLowerCase();
+    const names = Object.keys(who.outfits);
+    const last = phoneWearGet(who.name)?.outfit || '';
+    // 她穿哪一套：聊天模型写的衣服 tag 跟卡里几套对一对（用户刚发的话里点了哪套的名字也算），对上就用卡里那一套的写法
+    const attr = ((picTag.match(/\soutfit\s*=\s*"([^"]*)"/i) || [])[1] || '').trim();
+    const m = matchOutfit(who, aiPrompt, { hintText: forceSfw ? '' : latestPhoneUserText(), last });
+    let outfit = (attr && (names.find(k => k === attr) || names.find(k => attr.includes(k) || k.includes(attr)))) || m.outfit;
+    if (forceSfw) {
+        // 朋友圈这类公开的帖子：不拿私下、内衣那几套去发，也不改"她现在穿哪套"的记录
+        if (outfit && (PHONE_SUGGESTIVE.test(who.outfits[outfit]) || PHONE_EXPLICIT.test(who.outfits[outfit]))) outfit = '';
+        if (!outfit && !m.custom) outfit = names[0] || '';
+    } else if (outfit && hint?.source === 'darkforum') {
+        // 匿名论坛上的照片是别的时候拍的，不改"她现在穿哪一身衣服"的记录
+    } else if (outfit) {
+        phoneWearSet(who.name, outfit);
+    } else if (!m.custom) {
+        // 模型没写衣服：接着穿上回那一套，没记过就平时那一身衣服
+        outfit = (last && who.outfits[last]) ? last : (names[0] || '');
+    }
+    let tags = cleanTags((outfit ? m.tags : splitTags(aiPrompt)).join(', '));
+    if (forceSfw) tags = tags.split(', ').filter(t => !PHONE_EXPLICIT.test(t) && !PHONE_SUGGESTIVE.test(t)).join(', ');
+    const nude = !forceSfw && /(?<![a-z])(completely nude|nude|naked)(?![a-z])/.test(tags);
+    const wear = nude ? 'completely nude' : (outfit ? who.outfits[outfit] : '');
+
+    const all = `${wear}, ${tags}`;
+    const level = forceSfw ? 'sfw' : PHONE_EXPLICIT.test(all) ? 'explicit' : PHONE_SUGGESTIVE.test(all) ? 'suggestive' : 'sfw';
+    const man = !forceSfw && /(?<![a-z])(1boy|hetero|penis|fellatio|paizuri|handjob|footjob)(?![a-z])/.test(raw)
+        ? { name: 'user', base: '', male: true, user: true } : null;
+    const scene = { who, also: null, man, level, outfit, wear, wear2: '', scene: tags || DIRECT_SCENE, caption: '' };
+
+    const model = phoneModel(who);
+    await ensureComfy();
+    // 读句子的模型：按这串 tag 去电脑上的姿势库配一段姿势的句子，剩下的 tag 跟在后面
+    if (isSentenceModel(model) && tags) {
+        const p = await poseMatch(sigPoseUrl(), { tags, level, man: !!man });
+        if (p?.caption) {
+            const used = new Set(String(p.tags || '').split(',').map(t => t.trim()));
+            const rest = tags.split(', ').filter(t => !used.has(t));
+            scene.pose = p.key;
+            scene.frame = p.frame || '';
+            scene.canvas = p.canvas || '';
+            scene.caption = `${p.caption}${rest.length ? ` Other details: ${rest.join(', ')}.` : ''}`;
+        }
+    }
+    const built = composeScene(scene, model);
+    console.log(`[${EXT}] 手机配图 ${who.name}｜${MODEL_LABELS[model] || model}｜${level}｜衣着：${outfit || '（按 tag）'}${scene.pose ? `｜姿势：${scene.pose}` : ''}｜${tags}`);
+    const bridge = new ComfyUIBridge({ baseUrl: await ensureComfy() });
+    const category = ({ sms: 'sms', group: 'group', moments: 'moments', forum: 'forum', xhs: 'xhs' })[String(hint.source || '').replace(/_(user|command)$/, '')] || 'misc';
+    const { imageUrl } = await bridge.generate({
+        model, positive: built.positive, negative: built.negative, width: built.width, height: built.height,
+        steps: built.steps, cfg: built.cfg, sampler: built.sampler, scheduler: built.scheduler,
+        seed: null, denoise: 1.0,
+        pathContext: { worldbookName: contact.bookName || currentBookName(), characterName: who.name, category },
+        lorasApplied: built.lorasApplied,
+    });
+    return imageUrl;
+}
+
+// ────────────────────────────────────────────────────────────────────
+// v0.14.0 按需画图
+//
+// 平时聊天不带任何画图提示词。人物的画图 prompt 放在卡的世界书里、名字以"画图·"开头、
+// 关着的条目里（关着的条目不进聊天）。用户点楼层上的调色板按钮时才做三件事：
+//   1. 读这张卡的画图条目，看这一楼提到了谁；
+//   2. 单独调一次模型，问"画谁、此刻穿什么、画面是什么"（lib/scene-llm.js）；
+//   3. 拼 prompt 发给 ComfyUI，图转存进酒馆，贴到这一楼上（存在 extra 里，不进提示词）。
+// ────────────────────────────────────────────────────────────────────
+
+const MODEL_LABELS = {
+    nova_orange_xl: 'Nova Orange XL（最准，推荐）',
+    nova_asian_il: 'Nova Asian IL（线条干净）',
+    diving_illustrious: 'Diving Illustrious（平涂动画风）',
+    unholy_desire: 'Unholy Desire（光影好）',
+    wai_anihentai: 'WAI AniHentai（脸好看，不大照办）',
+    asian_realism: 'Asian Coser v3（老模型，棚拍感）',
+    lustify_v8: 'Lustify v8（老模型）',
+    jade_moss: 'Jade Moss v1.2（推荐）',
+    gonzalomo_moss: 'GonzaLomo MOSS v12（推荐）',
+    lust_klein: 'LUST Klein 9B（慢，吃显存）',
+};
+
+function sigSettings() {
+    return extension_settings[EXT];
+}
+
+const ANIME_MODELS = ['nova_orange_xl', 'nova_asian_il', 'diving_illustrious', 'unholy_desire', 'wai_anihentai'];
+// 三份列表各管各的：动漫、真人·亚裔、真人·欧美（和其他族裔）
+const REAL_ASIAN_ORDER = ['jade_moss', 'asian_realism'];
+const REAL_WEST_ORDER = ['gonzalomo_moss', 'lust_klein', 'lustify_v8'];
+const REAL_ROUTES = ['auto', 'asian', 'west'];
+
+/** 真人画风下这个人用亚裔模型还是欧美模型。asian = 这个人是不是亚裔（没有画图条目的陌生人是"看着像不像"）。 */
+function realModelFor(asian, age = 0) {
+    const s = sigSettings();
+    const ok = (id, fb) => (workflowTemplates[id] ? id : fb);
+    const route = REAL_ROUTES.includes(s.realRoute) ? s.realRoute : 'auto';
+    const useAsian = route === 'asian' || (route === 'auto' && asian && !(s.realAsianElderWest && age >= 33));
+    return useAsian ? ok(s.realAsianModel, 'jade_moss') : ok(s.realWestModel, 'gonzalomo_moss');
+}
+
+/** 这个人物用哪个模型画：画风是动漫就用选定的动漫模型；是真人就按族裔分亚裔模型、欧美模型。 */
+function sigModelFor(who) {
+    const s = sigSettings();
+    const ok = (id, fallback) => (workflowTemplates[id] ? id : fallback);
+    if (s.style === 'real') return realModelFor(raceInfo(who?.race).asian, who?.age || 0);
+    return ok(s.animeModel, ok(s.model, 'nova_orange_xl'));
+}
+
+// ComfyUI 的地址有两处记着（这里的设置、smart-phone 的设置），手机走热点时电脑的内网地址还会变。
+// 所以用之前先试一下：现在这个连不上，就把两处记的和推送时写的线索挨个试，连得上的那个定下来、两处一起改。
+let comfyResolved = '';
+
+function sigComfyUrl() {
+    return (comfyResolved || window.smartPhone?.getComfyuiUrl?.() || sigSettings().comfyuiUrl || '').replace(/\/+$/, '');
+}
+
+function adoptComfy(url) {
+    const u = String(url || '').trim().replace(/\/+$/, '');
+    if (!u) return;
+    const s = sigSettings();
+    comfyResolved = u;
+    if (s.comfyuiUrl !== u) {
+        s.comfyuiUrl = u;
+        saveSettingsDebounced();
+    }
+    $('#sig_url').val(u);
+    try {
+        if (window.smartPhone?.getComfyuiUrl?.() !== u) window.smartPhone?.setComfyuiUrl?.(u);
+    } catch { /* smart-phone 没装或是老版本 */ }
+}
+
+/** 返回一个连得上的 ComfyUI 地址；都连不上就返回现在记着的那个（后面的请求会报连不上）。 */
+async function ensureComfy() {
+    const cur = sigComfyUrl();
+    if (cur && comfyResolved === cur && await probeComfy(cur, 2500)) return cur;
+    const seen = new Set();
+    const cands = [cur, sigSettings().comfyuiUrl, window.smartPhone?.getComfyuiUrl?.(), ...(await hintedHosts())]
+        .map(u => String(u || '').trim().replace(/\/+$/, ''))
+        .filter(u => u && !seen.has(u) && seen.add(u));
+    for (const u of cands) {
+        if (await probeComfy(u, 2000)) {
+            if (u !== cur) console.log(`[${EXT}] ComfyUI 地址换成连得上的 ${u}（原来 ${cur || '空'}）`);
+            adoptComfy(u);
+            refreshPoseInfo(true);
+            return u;
+        }
+    }
+    return cur;
+}
+
+/** 电脑上姿势库（draw-poses MCP 服务）的地址。 */
+function sigPoseUrl() {
+    return poseToolUrl(sigComfyUrl(), sigSettings().poseUrl);
+}
+
+/**
+ * 把从电脑上取来的姿势并进画面：镜头、姿势、体位用姿势库的，表情、衣服状态、地点用模型现写的。
+ * 读句子的模型看 caption，读 tag 的模型看 scene，两样都并上。
+ */
+async function applyPose(scene, key) {
+    if (!key) return null;
+    const p = await poseGet(sigPoseUrl(), key);
+    if (!p) return null;
+    scene.pose = p.key;
+    scene.poseName = p.name;
+    scene.frame = p.frame || '';
+    scene.canvas = p.canvas || '';
+    if (p.caption) scene.caption = [p.caption, scene.caption].filter(Boolean).join(' ');
+    if (p.tags) scene.scene = cleanTags(`${p.tags}, ${scene.scene || ''}`);
+    // 姿势里有男人，画面就得有男人；姿势是露出的，尺度跟上
+    if (p.man && !scene.man) scene.man = { name: 'user', base: '', male: true, user: true };
+    const order = ['sfw', 'suggestive', 'explicit'];
+    if (order.indexOf(p.level) > order.indexOf(scene.level)) scene.level = p.level;
+    return p;
+}
+
+// ── ComfyUI 地址：测试、自动找 ──
+
+async function probeComfy(base, timeoutMs = 2500) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    try {
+        const r = await fetch(`${String(base).replace(/\/+$/, '')}/system_stats`, { signal: ctl.signal });
+        return r.ok;
+    } catch {
+        return false;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+// lib/hosts.js 里可以写上电脑的地址（["http://电脑IP:8188", ...]），给"自动找"当线索
+async function hintedHosts() {
+    return Array.isArray(HOSTS) ? HOSTS.filter(x => typeof x === 'string' && x) : [];
+}
+
+/** 找一个连得上的 ComfyUI：先试现在的地址和线索，再把它们所在的网段扫一遍。 */
+async function findComfy(onProgress = () => {}) {
+    const firsts = [...new Set([sigSettings().comfyuiUrl, ...(await hintedHosts()), 'http://127.0.0.1:8188'].filter(Boolean).map(u => u.replace(/\/+$/, '')))];
+    for (const u of firsts) {
+        onProgress(`试 ${u}`);
+        if (await probeComfy(u)) return u;
+    }
+    const nets = [];
+    for (const u of firsts) {
+        const m = u.match(/^(https?:\/\/)(\d+\.\d+\.\d+)\.\d+(:\d+)?$/);
+        if (m && m[2] !== '127.0.0' && !nets.some(n => n.net === m[2])) nets.push({ scheme: m[1], net: m[2], port: m[3] || ':8188' });
+    }
+    for (const n of nets) {
+        onProgress(`扫 ${n.net}.x`);
+        const ips = Array.from({ length: 254 }, (_, i) => `${n.scheme}${n.net}.${i + 1}${n.port}`);
+        for (let i = 0; i < ips.length; i += 48) {
+            const hits = await Promise.all(ips.slice(i, i + 48).map(async u => (await probeComfy(u, 2000)) ? u : null));
+            const ok = hits.find(Boolean);
+            if (ok) return ok;
+        }
+    }
+    return '';
+}
+
+// ── 设置面板 ──
+
+function injectSettingsPanel() {
+    if ($('#sig_settings').length) return;
+    const host = $('#extensions_settings2').length ? $('#extensions_settings2') : $('#extensions_settings');
+    if (!host.length) return;
+    const s = sigSettings();
+    const optionsOf = (ids) => ids.filter(k => workflowTemplates[k]).map(k => `<option value="${k}">${MODEL_LABELS[k] || k}</option>`).join('');
+    if (!workflowTemplates[s.animeModel]) s.animeModel = workflowTemplates[s.model] && ANIME_MODELS.includes(s.model) ? s.model : 'nova_orange_xl';
+    // 0.16 起真人默认换成两个 MOSS 模型。老版本存下来的如果还是当时的默认（没动过），换过来；只换这一次，之后用户选什么就是什么
+    if (!s.realDefaultsV16) {
+        if (s.realAsianModel === 'asian_realism') s.realAsianModel = 'jade_moss';
+        if (s.realWestModel === 'lustify_v8') s.realWestModel = 'gonzalomo_moss';
+        s.realDefaultsV16 = true;
+        saveSettingsDebounced();
+    }
+    if (!workflowTemplates[s.realAsianModel]) s.realAsianModel = 'jade_moss';
+    if (!workflowTemplates[s.realWestModel]) s.realWestModel = 'gonzalomo_moss';
+    if (!REAL_ASIAN_ORDER.includes(s.realAsianModel)) s.realAsianModel = 'jade_moss';
+    if (!REAL_WEST_ORDER.includes(s.realWestModel)) s.realWestModel = 'gonzalomo_moss';
+    if (!REAL_ROUTES.includes(s.realRoute)) s.realRoute = 'auto';
+    if (s.style !== 'real') s.style = 'anime';
+    host.append(`
+        <div id="sig_settings">
+            <div class="inline-drawer">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b>画图（Smart Image Gen）</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                </div>
+                <div class="inline-drawer-content">
+                    <label class="checkbox_label" for="sig_enabled"><input type="checkbox" id="sig_enabled"><span>启用</span></label>
+                    <label for="sig_url">ComfyUI 地址（电脑上 启动ComfyUI.bat 窗口里"手机端访问"那一行）</label>
+                    <input id="sig_url" class="text_pole" type="text" placeholder="http://电脑IP:8188">
+                    <div class="flex-container">
+                        <div id="sig_test" class="menu_button">测试连接</div>
+                        <div id="sig_find" class="menu_button">自动找</div>
+                    </div>
+                    <label for="sig_pose_url">姿势库地址（电脑上的 MCP 服务；留空 = 跟 ComfyUI 同一台电脑的 8189 端口）</label>
+                    <div class="flex-container">
+                        <input id="sig_pose_url" class="text_pole" type="text" placeholder="留空自动：http://电脑IP:8189/mcp">
+                        <div id="sig_pose_test" class="menu_button">测试</div>
+                    </div>
+                    <small id="sig_pose_info"></small>
+                    <label for="sig_style">画风</label>
+                    <select id="sig_style" class="text_pole">
+                        <option value="anime">动漫（所有人物都用下面选的动漫模型）</option>
+                        <option value="real">真人（亚裔用亚裔模型，其他族裔用欧美模型）</option>
+                    </select>
+                    <label for="sig_anime_model">动漫模型</label>
+                    <select id="sig_anime_model" class="text_pole">${optionsOf(ANIME_MODELS)}</select>
+                    <label for="sig_real_asian">真人·亚裔人物用</label>
+                    <select id="sig_real_asian" class="text_pole">${optionsOf(REAL_ASIAN_ORDER)}</select>
+                    <label for="sig_real_west">真人·欧美和其他族裔人物用</label>
+                    <select id="sig_real_west" class="text_pole">${optionsOf(REAL_WEST_ORDER)}</select>
+                    <label for="sig_real_route">真人·谁用哪个</label>
+                    <select id="sig_real_route" class="text_pole">
+                        <option value="auto">按人物的族裔自动分（推荐）</option>
+                        <option value="asian">所有人都用亚裔模型</option>
+                        <option value="west">所有人都用欧美模型</option>
+                    </select>
+                    <label class="checkbox_label" for="sig_real_elder"><input type="checkbox" id="sig_real_elder"><span>真人·33 岁以上的亚裔人物也用欧美模型（亚裔模型选 Asian Coser 时用，它画不出熟妇脸）</span></label>
+                    <label class="checkbox_label" for="sig_save_local"><input type="checkbox" id="sig_save_local"><span>画好的图存进酒馆（关掉就只留 ComfyUI 的链接）</span></label>
+                    <small id="sig_card_info"></small>
+                    <div id="sig_dc_row">
+                        <label for="sig_dc_who">直接画人物（不看楼层，按人物 + 衣着出图）</label>
+                        <div class="flex-container">
+                            <select id="sig_dc_who" class="text_pole"></select>
+                            <select id="sig_dc_outfit" class="text_pole"></select>
+                        </div>
+                        <select id="sig_dc_pose" class="text_pole"><option value="">姿势：站着看镜头</option></select>
+                        <input id="sig_dc_hint" class="text_pole" type="text" placeholder="画面要求（可不填，写英文）：sitting on sofa, from side">
+                        <div class="flex-container">
+                            <div id="sig_dc_go" class="menu_button">画这一身衣服</div>
+                            <div id="sig_dc_set" class="menu_button" title="之后画楼层时，她就穿这一身衣服，直到正文里再换">之后的图都穿这身衣服</div>
+                        </div>
+                        <div id="sig_dc_preview"></div>
+                    </div>
+                    <div id="sig_clean_row">
+                        <label>清图（省硬盘）</label>
+                        <label class="checkbox_label" for="sig_clean_floors"><input type="checkbox" id="sig_clean_floors" checked><span>贴在楼层上的图也删</span></label>
+                        <div class="flex-container">
+                            <div id="sig_clean_go" class="menu_button">清空聊天和帖子的图（留人设图）</div>
+                        </div>
+                        <small id="sig_clean_info"></small>
+                    </div>
+                    <small>用法：楼层右上角"…"里的调色板按钮，或者魔棒菜单里的"画最后一楼"。聊天里让她换了哪一身衣服，后面的图就接着画那一身衣服，到她再换为止；想手动定就在上面选好人物和衣着点"之后的图都穿这身衣服"。也可以直接选人物和衣着画一张，或者发 /sigdraw 人名 衣着名。人物 prompt 读的是世界书里名字以"画图·"开头的条目，这些条目保持关闭就行，不占聊天字数。</small>
+                </div>
+            </div>
+        </div>
+    `);
+    $('#sig_enabled').prop('checked', !!s.enabled).on('change', function () { s.enabled = this.checked; saveSettingsDebounced(); });
+    $('#sig_url').val(sigComfyUrl() || s.comfyuiUrl).on('change', function () { adoptComfy(this.value); refreshPoseInfo(true); });
+    const showRows = () => {
+        const real = s.style === 'real';
+        $('#sig_anime_model, label[for="sig_anime_model"]').toggle(!real);
+        $('#sig_real_asian, label[for="sig_real_asian"], #sig_real_west, label[for="sig_real_west"], #sig_real_route, label[for="sig_real_route"], label[for="sig_real_elder"]').toggle(real);
+    };
+    $('#sig_style').val(s.style).on('change', function () { s.style = this.value === 'real' ? 'real' : 'anime'; saveSettingsDebounced(); showRows(); });
+    $('#sig_anime_model').val(s.animeModel).on('change', function () { s.animeModel = this.value; saveSettingsDebounced(); });
+    $('#sig_real_asian').val(s.realAsianModel).on('change', function () { s.realAsianModel = this.value; saveSettingsDebounced(); });
+    $('#sig_real_west').val(s.realWestModel).on('change', function () { s.realWestModel = this.value; saveSettingsDebounced(); });
+    $('#sig_real_route').val(s.realRoute).on('change', function () { s.realRoute = REAL_ROUTES.includes(this.value) ? this.value : 'auto'; saveSettingsDebounced(); });
+    $('#sig_real_elder').prop('checked', !!s.realAsianElderWest).on('change', function () { s.realAsianElderWest = this.checked; saveSettingsDebounced(); });
+    showRows();
+    $('#sig_save_local').prop('checked', s.saveLocal !== false).on('change', function () { s.saveLocal = this.checked; saveSettingsDebounced(); });
+    $('#sig_test').on('click', async () => {
+        toastr.info(`正在连 ${sigComfyUrl()}`);
+        const u = await ensureComfy();
+        if (await probeComfy(u, 4000)) toastr.success(`连上了：${u}`);
+        else toastr.error('连不上。看看电脑上 ComfyUI 开着没有、手机和电脑在不在同一个网里，或者点"自动找"。');
+    });
+    $('#sig_find').on('click', async () => {
+        toastr.info('正在找，最多半分钟');
+        const u = await findComfy();
+        if (!u) return void toastr.error('没找到。把电脑上"手机端访问"那一行的地址填进来再试。');
+        adoptComfy(u);
+        refreshPoseInfo(true);
+        toastr.success(`找到了：${u}`);
+    });
+    $('#sig_dc_go').on('click', () => drawCharacter($('#sig_dc_who').val(), $('#sig_dc_outfit').val(), String($('#sig_dc_hint').val() || ''), String($('#sig_dc_pose').val() || '')));
+    $('#sig_pose_url').val(s.poseUrl || '').on('change', function () { s.poseUrl = String(this.value || '').trim().replace(/\/+$/, ''); saveSettingsDebounced(); refreshPoseInfo(true); });
+    $('#sig_pose_test').on('click', () => refreshPoseInfo(true, true));
+    refreshPoseInfo();
+    $('#sig_dc_set').on('click', () => setWearing($('#sig_dc_who').val(), $('#sig_dc_outfit').val()));
+    $('#sig_clean_go').on('click', () => cleanupGenerated());
+    refreshCardInfo();
+}
+
+async function refreshCardInfo() {
+    const el = $('#sig_card_info');
+    if (!el.length) return;
+    try {
+        const list = await loadAnchors({ force: true });
+        el.text(list.length ? `这张卡：读到 ${list.length} 个人物的画图条目。` : '这张卡：世界书里没有"画图·"开头的条目，画不了卡里的人物。');
+        fillDirectDraw(list);
+    } catch {
+        el.text('');
+    }
+}
+
+// ── 楼层按钮 ──
+
+function injectMessageButton() {
+    // 按钮直接放在楼层右上角那一排（"…"的左边），不用先点开"…"再找——手机上那一排图标又小又挤
+    const html = '<div title="画这一楼" class="mes_button sig_draw fa-solid fa-palette"></div>';
+    const place = (bar) => {
+        const $bar = $(bar);
+        $bar.find('.extraMesButtons .sig_draw').remove();
+        if ($bar.children('.sig_draw').length) return;
+        const hint = $bar.children('.extraMesButtonsHint');
+        if (hint.length) hint.before(html);
+        else $bar.prepend(html);
+    };
+    $('#message_template .mes_buttons').each(function () { place(this); });
+    $('#chat .mes .mes_buttons').each(function () { place(this); });
+    $(document).off('click.sig').on('click.sig', '.sig_draw', function () {
+        const id = Number($(this).closest('.mes').attr('mesid'));
+        if (Number.isInteger(id)) drawMessage(id);
+    });
+}
+
+function setDrawing(mesId, on) {
+    $(`#chat .mes[mesid="${mesId}"] .sig_draw`).toggleClass('sig_busy fa-spinner fa-spin', on).toggleClass('fa-palette', !on);
+}
+
+// ── 画一楼 ──
+
+const sigBusy = new Set();
+
+async function drawMessage(mesId, hint = '') {
+    const s = sigSettings();
+    if (!s.enabled) return void toastr.info('画图没启用，到扩展设置里的"画图"打开。');
+    const ctx = getContext();
+    const msg = ctx.chat?.[mesId];
+    if (!msg) return;
+    if (sigBusy.has(mesId)) return void toastr.info('这一楼正在画');
+    if (document.body.dataset.generating === 'true') return void toastr.info('等这一回合出完再画');
+
+    sigBusy.add(mesId);
+    setDrawing(mesId, true);
+    const note = (text) => toastr.info(text, '画图', { timeOut: 6000 });
+    try {
+        const anchors = await loadAnchors();
+        if (!anchors.length) return void toastr.warning('这张卡的世界书里没有"画图·"开头的人物条目，画不了。');
+
+        const text = cleanMessageText(msg.mes);
+        const prevText = (ctx.chat.slice(Math.max(0, mesId - 2), mesId) || []).map(m => cleanMessageText(m.mes)).join('\n');
+        let found = findMentioned(anchors, text);
+        // 这一楼没点名（整楼都是"她"）就连前两楼一起找
+        if (!found.some(x => !x.anchor.male)) found = findMentioned(anchors, `${prevText}\n${text}`);
+        const women = found.filter(x => !x.anchor.male).slice(0, 6).map(x => x.anchor);
+        const men = found.filter(x => x.anchor.male).slice(0, 2).map(x => x.anchor);
+        if (!women.length) return void toastr.warning('这一楼和前两楼里没提到卡里有画图条目的人。');
+        const candidates = [...women, ...men];
+
+        note('正在看这一楼画什么…');
+        // 画风是真人、而且选的真人模型里有读句子的，才让模型多写一栏英文画面描述
+        const caption = s.style === 'real' && [s.realAsianModel, s.realWestModel].some(isSentenceModel);
+        // 她之前穿的是哪一身衣服、之后有没有换过：上一张图的记录 + 这之间说到换衣服的话
+        const meta = ctx.chatMetadata || {};
+        pruneWear(meta, ctx.chat.length);
+        const wearing = buildWearing({ meta, chat: ctx.chat, mesId, candidates, clean: cleanMessageText });
+        // 电脑上的姿势库连得上，就让模型从里面挑姿势；连不上照旧现写
+        await ensureComfy();
+        const poseMenu = await poseList(sigPoseUrl());
+        const poseKeys = poseMenu ? new Set(poseMenu.poses.map(p => p.key)) : null;
+        const req = buildSceneRequest({ candidates, text, before: prevText.slice(-500), userName: ctx.name1 || '', hint, caption, wearing, poses: poseMenuText(poseMenu) });
+        let scene = null;
+        try {
+            const raw = await ctx.generateRaw({ prompt: req.user, systemPrompt: req.system, responseLength: 4000 });
+            scene = parseSceneReply(raw, candidates, poseKeys);
+            if (!scene) console.warn(`[${EXT}] 模型回的不是能用的 JSON：`, raw);
+        } catch (e) {
+            console.warn(`[${EXT}] 看这一楼时模型调用出错`, e);
+        }
+        if (!scene) {
+            scene = fallbackScene(candidates, latestWear(meta, candidates.find(a => !a.male)?.name, mesId)?.outfit || '');
+            toastr.warning('模型没回出画面，先按默认姿势画一张。');
+        }
+        if (scene.pose && !(await applyPose(scene, scene.pose))) scene.pose = '';
+        // 记下这一楼她穿的是哪一身衣服，后面的楼没再提衣服就接着画这一身衣服。脱光的不记（穿回去时还得知道原来是哪一套）
+        if (!scene.fallback) {
+            const nude = (w) => /completely nude/.test(w || '');
+            if (scene.wear && !nude(scene.wear)) recordWear(meta, scene.who.name, { mesId, outfit: scene.outfit || '', wear: scene.outfit ? '' : scene.wear });
+            if (scene.also && scene.wear2 && !nude(scene.wear2)) recordWear(meta, scene.also.name, { mesId, outfit: scene.outfit2 || '', wear: scene.outfit2 ? '' : scene.wear2 });
+        }
+
+        const { url, built, model } = await renderScene(scene, 'scene', note);
+        const title = `${built.label}｜${scene.outfit ? scene.outfit + '：' : ''}${scene.wear}｜${scene.scene}`;
+        await attachImageToMessage(mesId, url, title, { who: scene.who.name, model, level: scene.level, outfit: scene.outfit || '', pose: scene.pose || '', wear: scene.wear, scene: scene.scene, wearing });
+        toastr.success(`画好了：${built.label}${[scene.outfit ? `${scene.outfit}那一身衣服` : '', scene.poseName || ''].filter(Boolean).map(x => `（${x}）`).join('')}`, '画图');
+    } catch (err) {
+        console.error(`[${EXT}] 画图失败`, err);
+        const m = String(err?.message || err);
+        toastr.error(/Failed to fetch|NetworkError|abort/i.test(m) ? '连不上 ComfyUI。到扩展设置的"画图"里点"测试连接"或"自动找"。' : `画图失败：${m.slice(0, 200)}`);
+    } finally {
+        sigBusy.delete(mesId);
+        setDrawing(mesId, false);
+    }
+}
+
+/** 拼 prompt、发 ComfyUI、存进酒馆。画楼层和直接画人物共用。 */
+async function renderScene(scene, category, note = () => {}) {
+    const s = sigSettings();
+    const model = sigModelFor(scene.who);
+    const built = composeScene(scene, model);
+    console.log(`[${EXT}] 画 ${built.label}｜${MODEL_LABELS[model] || model}｜${scene.level}｜衣着：${scene.wear}｜画面：${scene.scene}`);
+    note(`正在画：${built.label}（${MODEL_LABELS[model] || model}）`);
+
+    const bridge = new ComfyUIBridge({ baseUrl: await ensureComfy() });
+    const { imageUrl } = await bridge.generate({
+        model,
+        positive: built.positive,
+        negative: built.negative,
+        width: built.width,
+        height: built.height,
+        steps: built.steps,
+        cfg: built.cfg,
+        sampler: built.sampler,
+        scheduler: built.scheduler,
+        seed: null,
+        denoise: 1.0,
+        pathContext: { worldbookName: currentBookName(), characterName: scene.who.name, category },
+        lorasApplied: built.lorasApplied,
+    });
+
+    let url = imageUrl;
+    if (s.saveLocal !== false) {
+        try {
+            url = await saveImageToTavern(imageUrl);
+        } catch (e) {
+            console.warn(`[${EXT}] 图没存进酒馆，先用 ComfyUI 的链接`, e);
+        }
+    }
+    return { url, built, model };
+}
+
+// ── 不看楼层，直接画某个人物穿某一套衣着 ──
+// 画图条目里每个人都有几套衣着（日常、正式、健身……各一行 tag），这里按"人名 + 衣着名"直接出图，
+// 不调聊天模型。衣着名可以只写开头几个字；不写就是第一套；写"裸体"就是不穿。
+
+const DIRECT_SCENE = 'cowboy shot, standing, looking at viewer, light smile, indoors, soft lighting';
+const DIRECT_CAPTION = 'Medium shot from the thighs up at eye level. She stands facing the camera in a relaxed pose with a light smile, in a softly lit room.';
+
+function findWoman(anchors, name) {
+    const n = String(name || '').trim();
+    if (!n) return null;
+    const women = anchors.filter(a => !a.male);
+    return women.find(a => a.name === n) || women.find(a => a.alias.includes(n)) || women.find(a => a.name.includes(n) || n.includes(a.name)) || null;
+}
+
+function pickOutfit(who, outfit) {
+    const o = String(outfit || '').trim();
+    const names = Object.keys(who.outfits);
+    if (/^(裸体|裸|全裸|nude)$/i.test(o)) return { name: '裸体', tags: 'completely nude', nude: true };
+    if (!o) return names.length ? { name: names[0], tags: who.outfits[names[0]] } : null;
+    const hit = names.find(k => k === o) || names.find(k => k.startsWith(o)) || names.find(k => k.includes(o) || o.includes(k));
+    return hit ? { name: hit, tags: who.outfits[hit] } : null;
+}
+
+/**
+ * @param {string} name 人物名（画图条目里的名字或别名）
+ * @param {string} outfit 衣着名；空 = 第一套；"裸体" = 不穿
+ * @param {string} hint 画面要求，英文（tag 或句子都行），空 = 站着看镜头
+ * @returns {Promise<string|null>} 图的地址
+ */
+async function drawCharacter(name, outfit = '', hint = '', poseKey = '') {
+    const s = sigSettings();
+    if (!s.enabled) return void toastr.info('画图没启用，到扩展设置里的"画图"打开。');
+    if (sigBusy.has('direct')) return void toastr.info('上一张还在画');
+    const note = (text) => toastr.info(text, '画图', { timeOut: 6000 });
+    sigBusy.add('direct');
+    $('#sig_dc_go').addClass('sig_busy');
+    try {
+        await ensureComfy();
+        const anchors = await loadAnchors();
+        const who = findWoman(anchors, name);
+        if (!who) return void toastr.warning(`这张卡的画图条目里没有"${String(name || '').trim()}"。`);
+        const picked = pickOutfit(who, outfit);
+        if (!picked) return void toastr.warning(`${who.name} 没有叫"${outfit}"的衣着。她有：${Object.keys(who.outfits).join('、') || '（没写衣着）'}`);
+
+        const tags = cleanTags(hint);
+        const sentence = /[a-z]{3,}\s+[a-z]{2,}\s+[a-z]{2,}/i.test(hint) ? cleanCaption(hint) : '';
+        const scene = {
+            who, also: null, man: null,
+            // 内衣、泳装、睡衣这类也是衣着，不按"日常整齐"画；裸体按露出画
+            level: picked.nude ? 'explicit' : 'suggestive',
+            wear: picked.tags, wear2: '',
+            scene: tags || DIRECT_SCENE,
+            caption: sentence || (tags ? '' : DIRECT_CAPTION),
+        };
+        // 选了姿势库里的姿势：镜头和姿势用它的，画面要求里写的并在后面
+        if (poseKey) {
+            if (!tags && !sentence) { scene.scene = ''; scene.caption = ''; }
+            const p = await applyPose(scene, poseKey);
+            if (!p) toastr.warning('姿势库没连上（电脑上的姿势库服务没开？），先按站着画。');
+            if (!p && !tags && !sentence) { scene.scene = DIRECT_SCENE; scene.caption = DIRECT_CAPTION; }
+            if (picked.nude) scene.level = 'explicit';
+        }
+        const { url, built } = await renderScene(scene, 'outfit', note);
+        const title = `${built.label}｜${picked.name}${scene.poseName ? '｜' + scene.poseName : ''}｜${scene.wear}`;
+        const ctx = getContext();
+        const last = (ctx.chat?.length || 0) - 1;
+        if (last >= 0) await attachImageToMessage(last, url, title, { who: who.name, outfit: picked.name, wear: scene.wear, scene: scene.scene });
+        $('#sig_dc_preview').html(`<img src="${url}" title="${title.replace(/"/g, '&quot;')}">`);
+        toastr.success(`画好了：${who.name}（${picked.name}）${last >= 0 ? '，贴在最后一楼' : ''}`, '画图');
+        return url;
+    } catch (err) {
+        console.error(`[${EXT}] 直接画人物失败`, err);
+        const m = String(err?.message || err);
+        toastr.error(/Failed to fetch|NetworkError|abort/i.test(m) ? '连不上 ComfyUI。到扩展设置的"画图"里点"测试连接"或"自动找"。' : `画图失败：${m.slice(0, 200)}`);
+        return null;
+    } finally {
+        sigBusy.delete('direct');
+        $('#sig_dc_go').removeClass('sig_busy');
+    }
+}
+
+/**
+ * 手动定：从最后一楼起，这个人物穿这一身衣服。之后画楼层就按它来，直到正文里她再换。
+ * @param {string} name 人物名
+ * @param {string} outfit 衣着名
+ */
+async function setWearing(name, outfit) {
+    const anchors = await loadAnchors();
+    const who = findWoman(anchors, name);
+    if (!who) return void toastr.warning(`这张卡的画图条目里没有"${String(name || '').trim()}"。`);
+    const picked = pickOutfit(who, outfit);
+    if (!picked || picked.nude) return void toastr.warning(`${who.name} 没有叫"${outfit}"的衣着。她有：${Object.keys(who.outfits).join('、') || '（没写衣着）'}`);
+    const ctx = getContext();
+    const last = (ctx.chat?.length || 0) - 1;
+    if (last < 0) return void toastr.warning('先打开一个聊天。');
+    recordWear(ctx.chatMetadata, who.name, { mesId: last, outfit: picked.name, wear: '', manual: true });
+    await ctx.saveChat();
+    toastr.success(`记下了：从现在这一楼起，${who.name}穿"${picked.name}"那一身衣服。`, '画图');
+}
+
+/** 看电脑上的姿势库连不连得上，把结果写在面板上，顺手填"直接画人物"的姿势下拉框。 */
+async function refreshPoseInfo(force = false, loud = false) {
+    const el = $('#sig_pose_info');
+    if (!el.length) return;
+    const url = sigPoseUrl();
+    const list = await poseList(url, { force });
+    // 等的这几秒里地址换过了（启动时会自动换到连得上的电脑地址），这一回的结果作废
+    if (url !== sigPoseUrl()) return;
+    el.text(list ? `姿势库：连上了，${list.poses.length} 个姿势（${url}）。画图时姿势从电脑上取。` : `姿势库：没连上（${url || '没有地址'}）。画图照常，姿势由模型现写。`);
+    if (loud) toastr[list ? 'success' : 'warning'](list ? `姿势库连上了，${list.poses.length} 个姿势` : '姿势库没连上。电脑上"启动ComfyUI.bat"会一起把它起来；或者单独开"启动姿势库.bat"。', '画图');
+    const sel = $('#sig_dc_pose');
+    if (!sel.length) return;
+    const keep = sel.val();
+    sel.empty().append($('<option>').val('').text('姿势：站着看镜头'));
+    if (list) {
+        const by = new Map();
+        for (const p of list.poses) {
+            if (!by.has(p.group)) by.set(p.group, $('<optgroup>').attr('label', list.groups?.[p.group] || p.group));
+            by.get(p.group).append($('<option>').val(p.key).text(p.name));
+        }
+        for (const g of by.values()) sel.append(g);
+        if (keep) sel.val(keep);
+    }
+}
+
+/** 设置面板里"直接画人物"的两个下拉框：人物、她的衣着。 */
+function fillDirectDraw(anchors) {
+    const whoSel = $('#sig_dc_who');
+    if (!whoSel.length) return;
+    const women = anchors.filter(a => !a.male);
+    const keep = whoSel.val();
+    whoSel.empty();
+    for (const a of women) whoSel.append($('<option>').val(a.name).text(a.name));
+    if (keep && women.some(a => a.name === keep)) whoSel.val(keep);
+    const fillOutfits = () => {
+        const who = women.find(a => a.name === whoSel.val());
+        const sel = $('#sig_dc_outfit').empty();
+        for (const k of Object.keys(who?.outfits || {})) sel.append($('<option>').val(k).text(k));
+        if (who?.nude) sel.append($('<option>').val('裸体').text('裸体'));
+    };
+    whoSel.off('change.sig').on('change.sig', fillOutfits);
+    fillOutfits();
+    $('#sig_dc_row').toggle(women.length > 0);
+}
+
+// ComfyUI 出的是 1664×2432 的 PNG，一张四五兆；转成 webp（不行就 jpg）再存进酒馆的图片目录
+async function saveImageToTavern(remoteUrl) {
+    const blob = await (await fetch(remoteUrl)).blob();
+    let dataUrl = '';
+    let format = 'png';
+    try {
+        const bmp = await createImageBitmap(blob);
+        const canvas = document.createElement('canvas');
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+        canvas.getContext('2d').drawImage(bmp, 0, 0);
+        dataUrl = canvas.toDataURL('image/webp', 0.9);
+        format = 'webp';
+        if (!dataUrl.startsWith('data:image/webp')) {
+            dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+            format = 'jpg';
+        }
+    } catch {
+        dataUrl = await new Promise((resolve, reject) => {
+            const fr = new FileReader();
+            fr.onload = () => resolve(String(fr.result));
+            fr.onerror = reject;
+            fr.readAsDataURL(blob);
+        });
+        format = 'png';
+    }
+    const ctx = getContext();
+    const folder = ctx.characters?.[ctx.characterId]?.name || 'smart-image-gen';
+    const saved = await stUtils.saveBase64AsFile(dataUrl.split(',')[1], folder, `sig_${Date.now()}`, format);
+    // 记个账：一键清图时照着这份单子删（别的聊天里贴的图也删得到）
+    const s = sigSettings();
+    if (!Array.isArray(s.savedImages)) s.savedImages = [];
+    s.savedImages.push(saved);
+    if (s.savedImages.length > 5000) s.savedImages.splice(0, s.savedImages.length - 5000);
+    saveSettingsDebounced();
+    return saved;
+}
+
+// ── 一键清图：聊天、帖子用过的图都删掉，只留人设图 ──
+// 三处：电脑上 ComfyUI 的 output（最占地方，一张四五兆）；存进酒馆、贴在楼层上的图；smart-phone 里记着的图片地址。
+
+const SIG_FILE_RE = /(?:^|\/)sig_\d+\.(?:webp|jpe?g|png)(?:\?.*)?$/i;
+
+function fmtSize(bytes) {
+    const n = Number(bytes) || 0;
+    if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} GB`;
+    if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+    return `${Math.round(n / 1024)} KB`;
+}
+
+async function comfyCleanup(method) {
+    const r = await fetch(`${await ensureComfy()}/sig/cleanup`, { method });
+    if (r.status === 404 || r.status === 405) throw new Error('NO_ENDPOINT');
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return await r.json();
+}
+
+/** 把一楼上插件贴的图摘掉（只摘 sig_ 开头的，用户自己贴的不动）。摘到了返回摘下来的地址。 */
+function stripSigMedia(msg, only = null) {
+    const ex = msg?.extra;
+    if (!ex) return [];
+    const gone = [];
+    const hit = (u) => typeof u === 'string' && SIG_FILE_RE.test(u) && (!only || only.has(u));
+    if (Array.isArray(ex.media)) {
+        const keep = ex.media.filter(m => { if (hit(m?.url)) { gone.push(m.url); return false; } return true; });
+        if (gone.length) {
+            if (keep.length) {
+                ex.media = keep;
+                ex.media_index = Math.min(Number(ex.media_index) || 0, keep.length - 1);
+            } else {
+                delete ex.media;
+                delete ex.media_index;
+                delete ex.inline_image;
+            }
+        }
+    }
+    if (hit(ex.image)) {
+        gone.push(ex.image);
+        delete ex.image;
+        delete ex.title;
+        delete ex.inline_image;
+    }
+    if (gone.length && !ex.media && !ex.image) delete ex.sig_scene;
+    return gone;
+}
+
+async function deleteTavernImage(url) {
+    try {
+        const path = decodeURIComponent(String(url).split('?')[0]).replace(/^\/+/, '');
+        const r = await fetch('/api/images/delete', { method: 'POST', headers: getContext().getRequestHeaders(), body: JSON.stringify({ path }) });
+        return r.ok;
+    } catch {
+        return false;
+    }
+}
+
+async function askConfirm(text) {
+    const ctx = getContext();
+    try {
+        if (typeof ctx.callGenericPopup === 'function' && ctx.POPUP_TYPE) {
+            return !!(await ctx.callGenericPopup(`<div class="sig-confirm">${text.replace(/\n/g, '<br>')}</div>`, ctx.POPUP_TYPE.CONFIRM, '', { okButton: '清空', cancelButton: '取消' }));
+        }
+    } catch { /* 用下面的 */ }
+    return window.confirm(text);
+}
+
+/**
+ * 一键清图。人设图不动。
+ * @param {object} [opt]
+ * @param {boolean} [opt.floors] 楼层上贴的图（存在酒馆里的）也删；不传就看设置面板里那个勾
+ * @param {boolean} [opt.ask] 先弹确认
+ */
+async function cleanupGenerated({ floors, ask = true } = {}) {
+    const s = sigSettings();
+    const withFloors = floors ?? ($('#sig_clean_floors').length ? $('#sig_clean_floors').prop('checked') : true);
+    if (sigBusy.size) return void toastr.info('有图正在画，等画完再清。');
+
+    // 先看电脑上有多少
+    let stat = null;
+    let comfyErr = '';
+    try {
+        stat = await comfyCleanup('GET');
+    } catch (e) {
+        comfyErr = String(e?.message || e);
+    }
+    const ctx = getContext();
+    const tracked = new Set(Array.isArray(s.savedImages) ? s.savedImages : []);
+    for (const m of ctx.chat || []) {
+        for (const x of m?.extra?.media || []) if (SIG_FILE_RE.test(x?.url || '')) tracked.add(x.url);
+        if (SIG_FILE_RE.test(m?.extra?.image || '')) tracked.add(m.extra.image);
+    }
+    // 没记过账的老图（加这个功能以前存的）：到酒馆的图片目录里把 sig_ 开头的都找出来。接口没有就算了
+    if (withFloors) {
+        try {
+            const headers = ctx.getRequestHeaders();
+            const folders = await (await fetch('/api/images/folders', { method: 'POST', headers, body: '{}' })).json();
+            for (const folder of Array.isArray(folders) ? folders : []) {
+                const files = await (await fetch('/api/images/list', { method: 'POST', headers, body: JSON.stringify({ folder }) })).json();
+                for (const f of Array.isArray(files) ? files : []) {
+                    if (SIG_FILE_RE.test(`/${f}`)) tracked.add(`user/images/${folder}/${f}`);
+                }
+            }
+        } catch { /* 有的酒馆（手机端）没有列目录的接口，就只删记过账的 */ }
+    }
+    if (ask) {
+        const lines = ['把聊天和帖子里用过的图清掉，人设图留着。', ''];
+        if (stat) lines.push(`· 电脑上 ComfyUI 出的图：${stat.files} 张，${fmtSize(stat.bytes)}（人设图 ${stat.keptRef} 张不动）`);
+        else if (comfyErr === 'NO_ENDPOINT') lines.push('· 电脑上 ComfyUI 出的图：清不了——ComfyUI 上没装清图接口（插件目录 comfyui/sig_cleanup 放进 ComfyUI 的 custom_nodes，重启 ComfyUI）');
+        else lines.push('· 电脑上 ComfyUI 出的图：清不了——现在连不上 ComfyUI');
+        if (withFloors) lines.push(`· 贴在楼层上的图：${new Set([...tracked].map(u => String(u).replace(/^\/+/, ''))).size} 张（存在酒馆里的，所有聊天的都算）`);
+        if (window.smartPhone?.resetPicCaches) lines.push('· 手机插件里短信、群聊、朋友圈、论坛、小红书的图：清掉，再打开时按原来的画面重新出');
+        lines.push('', '清了找不回来。');
+        if (!(await askConfirm(lines.join('\n')))) return null;
+    }
+
+    const out = { comfy: null, floors: 0, phone: null };
+    // 1. 电脑上 ComfyUI 的 output
+    if (stat) {
+        try {
+            out.comfy = await comfyCleanup('POST');
+        } catch (e) {
+            console.warn(`[${EXT}] 清 ComfyUI 的图出错`, e);
+        }
+    }
+    // 2. 楼层上贴的图：这个聊天的当场摘掉；别的聊天的文件先删，下回打开那个聊天时把空位摘掉
+    if (withFloors) {
+        let touched = false;
+        for (const m of ctx.chat || []) if (stripSigMedia(m).length) touched = true;
+        const uniq = new Set([...tracked].map(u => decodeURIComponent(String(u).split('?')[0]).replace(/^\/+/, '')));
+        for (const u of uniq) if (await deleteTavernImage(u)) out.floors++;
+        s.savedImages = [];
+        s.lastCleanup = Date.now();
+        saveSettingsDebounced();
+        if (touched) {
+            if (ctx.chatMetadata) ctx.chatMetadata.sig_pruned_at = Date.now();
+            await ctx.saveChat();
+            try { await ctx.reloadCurrentChat(); } catch { /* 画面没刷新不要紧，下回打开就没了 */ }
+        }
+    }
+    // 3. smart-phone 里记着的图片地址（人设图那边自己留着）
+    try {
+        out.phone = window.smartPhone?.resetPicCaches?.() || null;
+    } catch (e) {
+        console.warn(`[${EXT}] 清手机插件的图片缓存出错`, e);
+    }
+
+    const parts = [];
+    if (out.comfy) parts.push(`电脑上删了 ${out.comfy.deleted} 张，腾出 ${fmtSize(out.comfy.freed)}`);
+    else if (comfyErr) parts.push(comfyErr === 'NO_ENDPOINT' ? '电脑上的没清（ComfyUI 没装清图接口）' : '电脑上的没清（连不上 ComfyUI）');
+    if (withFloors) parts.push(`楼层上的图删了 ${out.floors} 张`);
+    if (out.phone) parts.push(`手机插件里清了 ${out.phone.pics + out.phone.posts} 处`);
+    toastr[out.comfy || out.floors || out.phone ? 'success' : 'warning'](parts.join('；') || '没有可清的。', '清图', { timeOut: 9000 });
+    $('#sig_clean_info').text('');
+    return out;
+}
+
+/** 清过图以后头一回打开别的聊天：把指到已删文件的楼层图摘掉，免得留一排裂图。 */
+async function pruneDeadMedia() {
+    const s = sigSettings();
+    const ctx = getContext();
+    const meta = ctx.chatMetadata;
+    if (!s.lastCleanup || !meta || !ctx.chat?.length) return;
+    if ((meta.sig_pruned_at || 0) >= s.lastCleanup) return;
+    const chatId = ctx.chatId;
+    const urls = new Set();
+    for (const m of ctx.chat) {
+        for (const x of m?.extra?.media || []) if (SIG_FILE_RE.test(x?.url || '')) urls.add(x.url);
+        if (SIG_FILE_RE.test(m?.extra?.image || '')) urls.add(m.extra.image);
+    }
+    const dead = new Set();
+    for (const u of urls) {
+        try {
+            const r = await fetch(u, { method: 'HEAD' });
+            if (r.status === 404) dead.add(u);
+        } catch { /* 查不了就当还在 */ }
+    }
+    if (getContext().chatId !== chatId) return;
+    meta.sig_pruned_at = Date.now();
+    if (!dead.size) return;
+    for (const m of ctx.chat) stripSigMedia(m, dead);
+    await ctx.saveChat();
+    try { await ctx.reloadCurrentChat(); } catch { /* 同上 */ }
+}
+
+// 图挂在楼层的 extra 上：酒馆自己显示、能点开放大、能删，不会发给聊天模型
+async function attachImageToMessage(mesId, url, title, info) {
+    const ctx = getContext();
+    const msg = ctx.chat[mesId];
+    if (!msg) return;
+    if (!msg.extra || typeof msg.extra !== 'object') msg.extra = {};
+    if (typeof ST.ensureMessageMediaIsArray === 'function') {
+        ST.ensureMessageMediaIsArray(msg);
+        if (!Array.isArray(msg.extra.media)) msg.extra.media = [];
+        msg.extra.media.push({ url, type: 'image', title, source: 'generated' });
+        msg.extra.media_index = msg.extra.media.length - 1;
+    } else {
+        msg.extra.image = url;
+        msg.extra.title = title;
+    }
+    msg.extra.inline_image = true;
+    msg.extra.sig_scene = info;
+    const el = $(`#chat .mes[mesid="${mesId}"]`);
+    if (el.length && typeof ST.appendMediaToMessage === 'function') ST.appendMediaToMessage(msg, el);
+    await ctx.saveChat();
+}
+
+window.smartImageGen.drawMessage = drawMessage;
+window.smartImageGen.drawCharacter = drawCharacter;
+window.smartImageGen.setWearing = setWearing;
+// smart-phone 设置页里的模型选择：三份列表（动漫 / 真人·亚裔 / 真人·欧美）和现在选的
+window.smartImageGen.getModelPrefs = () => {
+    const s = sigSettings();
+    const list = (ids) => ids.filter(k => workflowTemplates[k]).map(k => ({ id: k, label: MODEL_LABELS[k] || k }));
+    return {
+        style: s.style, animeModel: s.animeModel, realAsianModel: s.realAsianModel, realWestModel: s.realWestModel,
+        realRoute: REAL_ROUTES.includes(s.realRoute) ? s.realRoute : 'auto',
+        lists: { anime: list(ANIME_MODELS), asian: list(REAL_ASIAN_ORDER), west: list(REAL_WEST_ORDER) },
+    };
+};
+window.smartImageGen.setModelPrefs = (p = {}) => {
+    const s = sigSettings();
+    if (REAL_ASIAN_ORDER.includes(p.realAsianModel) && workflowTemplates[p.realAsianModel]) s.realAsianModel = p.realAsianModel;
+    if (REAL_WEST_ORDER.includes(p.realWestModel) && workflowTemplates[p.realWestModel]) s.realWestModel = p.realWestModel;
+    if (REAL_ROUTES.includes(p.realRoute)) s.realRoute = p.realRoute;
+    saveSettingsDebounced();
+    $('#sig_real_asian').val(s.realAsianModel);
+    $('#sig_real_west').val(s.realWestModel);
+    $('#sig_real_route').val(s.realRoute);
+    return window.smartImageGen.getModelPrefs();
+};
+// smart-phone 要图的回合来取"怎么写图片 tag"的表（表在电脑上的 draw-poses 服务里）；取不到返回 null
+window.smartImageGen.picGuide = async (args) => {
+    try {
+        if (!comfyResolved) await ensureComfy();
+        return await picGuide(sigPoseUrl(), args);
+    } catch { return null; }
+};
+window.smartImageGen.cleanupGenerated = cleanupGenerated;
+// /sigdraw 人名 衣着名 [画面要求]    衣着名不写 = 第一套；写"裸体" = 不穿
+try {
+    getContext().registerSlashCommand?.('sigdraw', (_args, value) => {
+        const [name = '', outfit = '', ...rest] = String(value || '').trim().split(/\s+/);
+        // 第三个词是姿势库里的 key（比如 sit_chair）就按那个姿势画，别的当画面要求
+        (async () => {
+            const list = rest.length === 1 ? await poseList(sigPoseUrl()) : null;
+            const isKey = !!list?.poses.some(p => p.key === rest[0]);
+            drawCharacter(name, outfit, isKey ? '' : rest.join(' '), isKey ? rest[0] : '');
+        })();
+        return '';
+    }, ['画人物'], '<span class="monospace">人名 衣着名 [画面要求]</span> – 按画图条目直接画这个人物穿这一身衣服（不看楼层）', true, true);
+    getContext().registerSlashCommand?.('sigwear', (_args, value) => {
+        const [name = '', outfit = ''] = String(value || '').trim().split(/\s+/);
+        setWearing(name, outfit);
+        return '';
+    }, ['穿这身衣服'], '<span class="monospace">人名 衣着名</span> – 从现在这一楼起，画图时这个人物穿这一身衣服，直到正文里她再换', true, true);
+} catch (e) {
+    console.warn(`[${EXT}] /sigdraw 没注册上`, e);
+}
+window.smartImageGen.findComfy = findComfy;
