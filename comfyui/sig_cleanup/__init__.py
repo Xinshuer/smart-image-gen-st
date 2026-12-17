@@ -8,6 +8,7 @@
 
   GET  /sig/cleanup   只统计：每一类有几张、占多少
   POST /sig/cleanup   删掉，回删了几张、腾出多少
+  POST /sig/cleanup/ref   {subfolder, filename} 删一张人设图（"换一张"以后被顶掉的那张）
 """
 import os
 
@@ -92,6 +93,34 @@ async def sig_cleanup_run(_request):
     out = _summary(found, kept)
     out.update({"deleted": deleted, "freed": freed, "failed": failed})
     return web.json_response(out)
+
+
+@PromptServer.instance.routes.post("/sig/cleanup/ref")
+async def sig_cleanup_one_ref(request):
+    """删一张人设图：用户点"换一张"以后被顶掉的那张。只删 output/<世界书>/<人物>/ref/<图> 这一层的图片文件。"""
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"deleted": False, "error": "bad json"}, status=400)
+    sub = str(body.get("subfolder") or "").replace("\\", "/").strip("/")
+    name = str(body.get("filename") or "")
+    parts = sub.split("/")
+    if len(parts) != 3 or parts[2] != "ref" or any(p in ("", ".", "..") for p in parts):
+        return web.json_response({"deleted": False, "error": "not a ref image"}, status=400)
+    if not name or os.path.basename(name) != name or os.path.splitext(name)[1].lower() not in IMAGE_EXT:
+        return web.json_response({"deleted": False, "error": "bad filename"}, status=400)
+    root = os.path.realpath(folder_paths.get_output_directory())
+    real = os.path.realpath(os.path.join(root, *parts, name))
+    if os.path.commonpath([root, real]) != root or os.path.dirname(real) != os.path.realpath(os.path.join(root, *parts)):
+        return web.json_response({"deleted": False, "error": "outside output"}, status=400)
+    if not os.path.isfile(real):
+        return web.json_response({"deleted": False, "error": "not found"})
+    try:
+        size = os.path.getsize(real)
+        os.remove(real)
+    except OSError as e:
+        return web.json_response({"deleted": False, "error": str(e)})
+    return web.json_response({"deleted": True, "freed": size})
 
 
 NODE_CLASS_MAPPINGS = {}

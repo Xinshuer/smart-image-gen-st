@@ -623,8 +623,8 @@ window.smartImageGen = {
         // 抽出来的形象是光着的、身材也跟卡里写的对不上（12-17 用户在手机上用动漫模型抽形象发现的）。
         if (isSentenceModel(model) || cardWho) {
             const b = cardWho
-                ? composeScene({ who: cardWho, also: null, man: null, level: 'sfw', wear: Object.values(cardWho.outfits)[0] || '', wear2: '', scene: DIRECT_SCENE, caption: DIRECT_CAPTION }, model)
-                : composePlainSentence({ tags: 'upper body, looking at viewer, light smile, plain background, soft lighting', people: [anchorSdPrompt || anchorPrompt], model, level: 'sfw' });
+                ? composeScene({ who: cardWho, also: null, man: null, level: 'sfw', wear: refWear(Object.values(cardWho.outfits)[0] || ''), wear2: '', scene: REF_SCENE, caption: REF_CAPTION }, model)
+                : composePlainSentence({ tags: REF_SCENE, people: [anchorSdPrompt || anchorPrompt], model, level: 'sfw' });
             const _c = window.smartPhone?.findContact?.(characterName);
             const out = await bridge.generate({
                 model, positive: b.positive, negative: b.negative, width: b.width, height: b.height, steps: b.steps, cfg: b.cfg,
@@ -1236,6 +1236,15 @@ async function renderScene(scene, category, note = () => {}) {
 
 const DIRECT_SCENE = 'cowboy shot, standing, looking at viewer, light smile, indoors, soft lighting';
 const DIRECT_CAPTION = 'Medium shot from the thighs up at eye level. She stands facing the camera in a relaxed pose with a light smile, in a softly lit room.';
+// 抽形象（联系人头像）用的画面：镜头近，腰以上；背景只有一面素墙。
+// 原来用上面"直接画人物"那一套（大腿以上、在房间里），真人模型常画成全身站在走廊里、家具灯具一堆，做头像时脸太小。
+const REF_SCENE = 'upper body, looking at viewer, light smile, simple background, grey background, soft lighting';
+const REF_CAPTION = 'Half-length portrait taken at eye level from about one meter away: the frame runs from just above her head down to her waist, and she fills most of the picture. She faces the camera in a relaxed pose with a light smile. Behind her is a plain light-grey wall, softly lit and out of focus, with no furniture and no other objects.';
+// 腰以下的衣物（袜子、鞋）画面里拍不到，写进去模型会把镜头拉远去拍它们
+const REF_OFFFRAME_WEAR = /(?<![a-z])(thighhighs|stockings|pantyhose|socks|kneehighs|legwear|leggings|heels|shoes|boots|sandals|sneakers|loafers|pumps|slippers|footwear|barefoot|garter straps?|anklet)(?![a-z])/;
+function refWear(wear) {
+    return String(wear || '').split(',').map(t => t.trim()).filter(t => t && !REF_OFFFRAME_WEAR.test(t.toLowerCase())).join(', ');
+}
 
 function findWoman(anchors, name) {
     const n = String(name || '').trim();
@@ -1653,6 +1662,18 @@ window.smartImageGen.picGuide = async (args) => {
     } catch { return null; }
 };
 window.smartImageGen.cleanupGenerated = cleanupGenerated;
+// 用户点"换一张"以后，被顶掉的那张人设图从电脑上删掉。地址不是 ComfyUI 的人设图、电脑上没装清图接口，都返回 false，不报错。
+window.smartImageGen.deleteRefImage = async (url) => {
+    try {
+        const q = new URL(String(url)).searchParams;
+        const filename = q.get('filename') || '';
+        const subfolder = (q.get('subfolder') || '').replace(/\\/g, '/');
+        if (!filename || !/\/ref$/.test(subfolder) || (q.get('type') || 'output') !== 'output') return false;
+        const r = await fetch(`${await ensureComfy()}/sig/cleanup/ref`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ subfolder, filename }) });
+        if (!r.ok) return false;
+        return !!(await r.json()).deleted;
+    } catch { return false; }
+};
 // /sigdraw 人名 衣着名 [画面要求]    衣着名不写 = 第一套；写"裸体" = 不穿
 try {
     getContext().registerSlashCommand?.('sigdraw', (_args, value) => {
