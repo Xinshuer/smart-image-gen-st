@@ -30,6 +30,7 @@ import { buildSceneRequest, parseSceneReply, fallbackScene, cleanMessageText, cl
 import { composeScene, raceInfo } from './lib/scene-compose.js';
 import { isSentenceModel, composePlainSentence, faceHiddenTags, wantsEyeBar, dropEyeBarTags, fixFaceHide, handHidden } from './lib/scene-sentence.js';
 import { recolorPinkInTags, wardrobeFor, PALETTE } from './lib/wardrobe.js';
+import { faceSig, clearBump, FACE_CLASH } from './lib/face-variety.js';
 import { buildWearing, recordWear, latestWear, pruneWear } from './lib/wear-state.js';
 import { enqueue, trackBridge, modelSwitched, queueInfo } from './lib/gen-queue.js';
 import { poseToolUrl, poseList, poseGet, poseMenuText, poseMatch, picGuide, isForumOnlyPose } from './lib/pose-tool.js';
@@ -636,7 +637,7 @@ window.smartImageGen = {
                 ? refOutfit.split(',').map(t => t.trim()).filter(t => t && !/(?<![a-z])(hijab|headscarf|head scarf|veil|niqab|mantilla|burqa|chador)(?![a-z])/i.test(t)).join(', ')
                 : refOutfit;
             const b = cardWho
-                ? composeScene({ who: cardWho, also: null, man: null, level: 'sfw', wear: wearNoScarf, wear2: '', scene: REF_SCENE, caption: REF_CAPTION, faceSalt: salt }, model)
+                ? composeScene({ who: cardWho, also: null, man: null, level: 'sfw', wear: wearNoScarf, wear2: '', scene: REF_SCENE, caption: REF_CAPTION, faceSalt: salt, faceBump: await netFaceBump(cardWho, salt) }, model)
                 : composePlainSentence({ tags: REF_SCENE, people: [anchorSdPrompt || anchorPrompt], model, level: 'sfw' });
             const _c = window.smartPhone?.findContact?.(characterName);
             const out = await bridge.generate({
@@ -807,6 +808,37 @@ function phoneWearSet(name, outfit) {
 }
 
 /**
+ * 网上认识的人，脸不能跟卡里的固定角色撞（12-18 用户定）。
+ * 脸是按"名字 + 形象的种子"从几样脸型、眼型里挑的，卡里七八十个人，新来的人挑到的那一套有三成会跟其中一个差不多。
+ * 这里拿她的脸跟卡里同一族裔的女人挨个比，撞了就换一套（faceOf 的 bump）。
+ * 算过的记在设置里（名字 + 种子 → 编号）：后面的图都用同一套，固定角色以后换了形象也不会让她的脸跟着变。
+ * @returns {Promise<number>} 0 = 原来那一套
+ */
+async function netFaceBump(who, salt) {
+    if (!who?.extra || who.male) return 0;
+    const s = sigSettings();
+    if (!s.netFace || typeof s.netFace !== 'object') s.netFace = {};
+    const key = `${who.name}#${salt || 0}`;
+    if (Number.isInteger(s.netFace[key])) return s.netFace[key];
+    let pick = { bump: 0, worst: 0, like: '' };
+    try {
+        const asian = !!raceInfo(who.race).asian;
+        const others = (await loadAnchors()).filter(a => !a.extra && !a.male && !!raceInfo(a.race).asian === asian).map((a) => {
+            const c = window.smartPhone?.findContact?.(a.name)?.anchor;
+            const has = !!c?.referenceImage || !!c?.refs?.[c?.refKey]?.lost;
+            return faceSig(a, { asian, salt: has ? (c.face ?? c.seed ?? 0) : 0 });
+        });
+        pick = clearBump(who, { asian, salt }, others);
+        console.log(`[${EXT}] 网友 ${who.name} 的脸：跟卡里 ${others.length} 个人比过，用第 ${pick.bump} 套；最像的是 ${pick.like || '（没有）'}，${pick.worst} 分（${FACE_CLASH} 分算撞脸）`);
+    } catch (e) {
+        console.warn(`[${EXT}] 网友的脸没比成，用原来那一套`, e);
+    }
+    s.netFace[key] = pick.bump;
+    saveSettingsDebounced();
+    return pick.bump;
+}
+
+/**
  * 手机里某个联系人发的图，卡里有她的画图条目：长相和衣着用条目的，聊天模型写的 tag 当画面。
  * 她穿哪一套：pic 标签上的 outfit 属性 → 没写、tag 里也没写别的衣服，就接着穿上回记下的那一套 → 都没有就平时那一身衣服。
  * @returns {Promise<string|null>} 图的地址；卡里没有这个人返回 null（调用方走老路）
@@ -872,7 +904,7 @@ async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw }) {
     // 形象的图在电脑上被删了、还没重画的（refs 里那一条标着 lost）：种子和脸的配法还留着，照原来的脸画
     const hasLook = !!contact?.anchor?.referenceImage || !!contact?.anchor?.refs?.[contact?.anchor?.refKey]?.lost;
     const faceSalt = hasLook ? (contact.anchor.face ?? contact.anchor.seed ?? 0) : 0;
-    const scene = { who, also: null, man, level, outfit, wear, wear2: '', scene: tags || DIRECT_SCENE, caption: '', faceSalt };
+    const scene = { who, also: null, man, level, outfit, wear, wear2: '', scene: tags || DIRECT_SCENE, caption: '', faceSalt, faceBump: await netFaceBump(who, faceSalt) };
 
     const model = phoneModel(who);
     await ensureComfy();
