@@ -979,7 +979,7 @@ const MODEL_LABELS = {
     moody_moss: 'Moody Moss Mix v7.2（出图最快）',
     paxsinica_moss: 'Moss-PaxSinica V3（东西方的脸都画）',
     realblend_moss: 'Realistic Blend MOSS（脸偏成熟）',
-    clmd_anime_moss: 'MOSS 动漫 1.0（半厚涂，慢）',
+    clmd_anime_moss: 'MOSS 动漫 1.0（半厚涂）',
     lust_klein: 'LUST Klein 9B（慢，吃显存）',
 };
 
