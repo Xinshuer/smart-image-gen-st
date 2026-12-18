@@ -826,7 +826,7 @@ async function netFaceBump(who, salt) {
         const others = (await loadAnchors()).filter(a => !a.extra && !a.male && !!raceInfo(a.race).asian === asian).map((a) => {
             const c = window.smartPhone?.findContact?.(a.name)?.anchor;
             const has = !!c?.referenceImage || !!c?.refs?.[c?.refKey]?.lost;
-            return faceSig(a, { asian, salt: has ? (c.face ?? c.seed ?? 0) : 0 });
+            return faceSig(a, { asian, salt: window.smartPhone?.lookSalt ? window.smartPhone.lookSalt(a.name) : (has ? (c.face ?? c.seed ?? 0) : 0) });
         });
         pick = clearBump(who, { asian, salt }, others);
         console.log(`[${EXT}] 网友 ${who.name} 的脸：跟卡里 ${others.length} 个人比过，用第 ${pick.bump} 套；最像的是 ${pick.like || '（没有）'}，${pick.worst} 分（${FACE_CLASH} 分算撞脸）`);
@@ -903,7 +903,8 @@ async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw }) {
     // 脸型五官跟着她现在这张形象的种子走（没抽过形象就只按名字）
     // 形象的图在电脑上被删了、还没重画的（refs 里那一条标着 lost）：种子和脸的配法还留着，照原来的脸画
     const hasLook = !!contact?.anchor?.referenceImage || !!contact?.anchor?.refs?.[contact?.anchor?.refKey]?.lost;
-    const faceSalt = hasLook ? (contact.anchor.face ?? contact.anchor.seed ?? 0) : 0;
+    // 换了画图模型、这个模型下还没重画，而她的形象在别的模型下定下来过：照定下来那张的脸画（手机插件 0.22.8 起给 lookSalt）
+    const faceSalt = (contact?.name && window.smartPhone?.lookSalt) ? window.smartPhone.lookSalt(contact.name) : (hasLook ? (contact.anchor.face ?? contact.anchor.seed ?? 0) : 0);
     const scene = { who, also: null, man, level, outfit, wear, wear2: '', scene: tags || DIRECT_SCENE, caption: '', faceSalt, faceBump: await netFaceBump(who, faceSalt) };
 
     const model = phoneModel(who);
