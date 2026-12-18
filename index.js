@@ -1337,7 +1337,9 @@ async function drawMessage(mesId, hint = '') {
         const req = buildSceneRequest({ candidates, text, before: prevText.slice(-500), userName: ctx.name1 || '', hint, caption, wearing, poses: poseMenuText(poseMenu, { text: `${prevText.slice(-300)}\n${text}\n${hint || ''}` }) });
         let scene = null;
         try {
-            const raw = await ctx.generateRaw({ prompt: req.user, systemPrompt: req.system, responseLength: 4000 });
+            // 落单的半个字符（被截成两半的表情符号）先去掉：手机酒馆的后端收到它会一直不返回
+            const whole = (t) => String(t ?? '').replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
+            const raw = await ctx.generateRaw({ prompt: whole(req.user), systemPrompt: whole(req.system), responseLength: 4000 });
             scene = parseSceneReply(raw, candidates, poseKeys);
             if (!scene) console.warn(`[${EXT}] 模型回的不是能用的 JSON：`, raw);
         } catch (e) {
