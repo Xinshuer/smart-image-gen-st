@@ -804,13 +804,18 @@ async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw }) {
 const MODEL_LABELS = {
     nova_orange_xl: 'Nova Orange XL（最准，推荐）',
     nova_asian_il: 'Nova Asian IL（线条干净）',
-    diving_illustrious: 'Diving Illustrious（平涂动画风）',
     unholy_desire: 'Unholy Desire（光影好）',
     wai_anihentai: 'WAI AniHentai（脸好看，不大照办）',
+    zenitt_anima: 'Aristo Zenitt（美漫，脸最西式）',
+    atomico_anima: 'Atomico v7（美漫，线条干净）',
     asian_realism: 'Asian Coser v3（老模型，棚拍感）',
     lustify_v8: 'Lustify v8（老模型）',
     jade_moss: 'Jade Moss v1.2（推荐）',
     gonzalomo_moss: 'GonzaLomo MOSS v12（推荐）',
+    moody_moss: 'Moody Moss Mix v7.2（出图最快）',
+    paxsinica_moss: 'Moss-PaxSinica V3（东西方的脸都画）',
+    realblend_moss: 'Realistic Blend MOSS（脸偏成熟）',
+    clmd_anime_moss: 'MOSS 动漫 1.0（半厚涂，慢）',
     lust_klein: 'LUST Klein 9B（慢，吃显存）',
 };
 
@@ -818,10 +823,11 @@ function sigSettings() {
     return extension_settings[EXT];
 }
 
-const ANIME_MODELS = ['nova_orange_xl', 'nova_asian_il', 'diving_illustrious', 'unholy_desire', 'wai_anihentai'];
+const ANIME_MODELS = ['nova_orange_xl', 'nova_asian_il', 'unholy_desire', 'wai_anihentai', 'zenitt_anima', 'atomico_anima', 'clmd_anime_moss'];
 // 三份列表各管各的：动漫、真人·亚裔、真人·欧美（和其他族裔）
-const REAL_ASIAN_ORDER = ['jade_moss', 'asian_realism'];
-const REAL_WEST_ORDER = ['gonzalomo_moss', 'lust_klein', 'lustify_v8'];
+// PaxSinica 两份都放：作者说它东西方审美都有，实测亚裔、欧美的脸都画得对
+const REAL_ASIAN_ORDER = ['jade_moss', 'moody_moss', 'paxsinica_moss', 'asian_realism'];
+const REAL_WEST_ORDER = ['gonzalomo_moss', 'realblend_moss', 'paxsinica_moss', 'lust_klein', 'lustify_v8'];
 const REAL_ROUTES = ['auto', 'asian', 'west'];
 
 /** 真人画风下这个人用亚裔模型还是欧美模型。asian = 这个人是不是亚裔（没有画图条目的陌生人是"看着像不像"）。 */
@@ -1150,7 +1156,7 @@ async function drawMessage(mesId, hint = '') {
 
         note('正在看这一楼画什么…');
         // 画风是真人、而且选的真人模型里有读句子的，才让模型多写一栏英文画面描述
-        const caption = s.style === 'real' && [s.realAsianModel, s.realWestModel].some(isSentenceModel);
+        const caption = s.style === 'real' ? [s.realAsianModel, s.realWestModel].some(isSentenceModel) : isSentenceModel(s.animeModel);   // 动漫列表里也有读句子的了（MOSS 动漫）
         // 她之前穿的是哪一身衣服、之后有没有换过：上一张图的记录 + 这之间说到换衣服的话
         const meta = ctx.chatMetadata || {};
         pruneWear(meta, ctx.chat.length);
@@ -1239,7 +1245,10 @@ const DIRECT_CAPTION = 'Medium shot from the thighs up at eye level. She stands 
 // 抽形象（联系人头像）用的画面：镜头近，腰以上；背景只有一面素墙。
 // 原来用上面"直接画人物"那一套（大腿以上、在房间里），真人模型常画成全身站在走廊里、家具灯具一堆，做头像时脸太小。
 const REF_SCENE = 'upper body, looking at viewer, light smile, simple background, grey background, soft lighting';
-const REF_CAPTION = 'Half-length portrait taken at eye level from about one meter away: the frame runs from just above her head down to her waist, and she fills most of the picture. She faces the camera in a relaxed pose with a light smile. Behind her is a plain light-grey wall, softly lit and out of focus, with no furniture and no other objects.';
+// 这句话照着"直接画人物"那句的口气写，只把取景换成腰以上、地点换成一面素墙。
+// 头一版写的是 "Half-length portrait … plain light-grey wall … no furniture and no other objects"，GonzaLomo 十张里九张把脸画成娃娃样、颜色发艳、人显小；
+// 换成下面这句，同一组种子三张都是正常的照片（"portrait"、一条条否定句这类影棚腔的话它不吃）。
+const REF_CAPTION = 'Medium shot from the waist up at eye level, taken from about one meter away. She stands facing the camera in a relaxed pose with a light smile, in front of a plain wall in a softly lit room.';
 // 腰以下的衣物（袜子、鞋）画面里拍不到，写进去模型会把镜头拉远去拍它们
 const REF_OFFFRAME_WEAR = /(?<![a-z])(thighhighs|stockings|pantyhose|socks|kneehighs|legwear|leggings|heels|shoes|boots|sandals|sneakers|loafers|pumps|slippers|footwear|barefoot|garter straps?|anklet)(?![a-z])/;
 function refWear(wear) {
