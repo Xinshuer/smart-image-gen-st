@@ -18,6 +18,8 @@ import numpy as np
 
 _MODEL_NAME = "face_detection_yunet_2023mar.onnx"
 LEAK_SCORE = 0.88   # leak 模式下，认脸分数到这个数才算"眼睛露出来了"
+SAFETY_SCORE = 0.88  # safety 模式下，认脸分数到这个数、或者认脸框到 SAFETY_BOX，才算"画出了脸"
+SAFETY_BOX = 0.80
 _yunet = None
 _yolo = None
 _yolo_failed = False
@@ -202,6 +204,12 @@ def apply_eye_bar(bgr, mode="bar"):
     seen = [round(f["score"], 2) for f in faces]
     if mode == "leak":
         faces = [f for f in faces if f["score"] >= LEAK_SCORE]
+    if mode == "safety" and boxes is not None:
+        # 背对镜头的照片，后脑勺的头发会被两个模型都当成一张分数不高的脸（12-19 实测两张：0.84 / 0.72、0.85 / 0.74），
+        # 结果后脑勺上横一条黑条。真画出来的脸两个分数都高（0.9 以上 / 0.85 以上）。两个里有一个够高才补。
+        def _box_conf(f):
+            return max((b[4] for b in boxes if _inside(f["center"], b)), default=0.0)
+        faces = [f for f in faces if f["score"] >= SAFETY_SCORE or _box_conf(f) >= SAFETY_BOX]
     n = 0
     for f in faces:
         _draw_bar(out, f)

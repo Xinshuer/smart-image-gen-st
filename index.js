@@ -728,7 +728,7 @@ window.smartImageGen = {
             else if (kind === 'mast') pool = all.filter(p => p.group === 'mast' || (p.group === 'solo' && /^(masturbate|self_finger|selfie_finger)/.test(p.key)));
             else if (kind === 'sex') pool = all.filter(p => p.man && ['fore', 'sex', 'oral', 'after'].includes(p.group)).concat(all.filter(p => p.group === 'after' && !p.man)).filter(p => !isForumOnlyPose(p.key));
             else if (kind === 'expose' || kind === 'sm') pool = all.filter(p => p.group === kind && !isForumOnlyPose(p.key));
-            else pool = all.filter(p => p.group === 'daily' && p.level === 'sfw' && !/^sneak_/.test(p.key) && !/barbell|dumbbell|treadmill|yoga|squat_rack/.test(p.key));
+            else pool = all.filter(p => p.group === 'daily' && p.level === 'sfw' && !/^(sneak|meet)_/.test(p.key) && !/barbell|dumbbell|treadmill|yoga|squat_rack/.test(p.key));
         } catch { pool = []; }
         const out = [];
         for (const p of pickN(pool, n)) {

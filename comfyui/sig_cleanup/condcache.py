@@ -79,6 +79,18 @@ def _encode(clip, text):
     return clip.encode_from_tokens_scheduled(clip.tokenize(text))
 
 
+def _unload(clip):
+    """编完就把文字编码器从显存里卸掉。
+    不卸的话（ComfyUI 不带 --disable-smart-memory 时）它有五六个 GB 赖在显存里，画图模型只剩一 GB 多的余量，
+    采样从每步 0.9 秒掉到 1.35 秒（12-19 实测）。卸掉以后画图模型整个留在显存里连着画。"""
+    try:
+        import comfy.model_management as mm
+        mm.unload_model_and_clones(clip.patcher)
+        mm.soft_empty_cache()
+    except Exception as e:  # noqa: BLE001
+        print(f"[sig_cleanup] 文字编码器没卸掉（不要紧，只是慢一点）：{e}")
+
+
 def stats():
     with _lock:
         return {"entries": len(_cache), "bytes": _bytes}
@@ -117,6 +129,8 @@ class SigCondWarm:
                 continue
             _put(k, _encode(clip, t))
             done += 1
+        if done:
+            _unload(clip)
         s = stats()
         print(f"[sig_cleanup] 提示词先编：新编 {done} 条，已有 {had} 条；内存里共 {s['entries']} 条 {s['bytes'] / 1048576:.0f} MB")
         return {"ui": {"text": [json.dumps({"encoded": done, "had": had, **s})]}}
@@ -149,7 +163,9 @@ class SigCondGet:
         hit = _get(k)
         if hit is not None:
             return (hit,)
-        return (_put(k, _encode(clip, text)),)
+        cond = _put(k, _encode(clip, text))
+        _unload(clip)
+        return (cond,)
 
 
 def clear():
