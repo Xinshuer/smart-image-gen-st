@@ -55,7 +55,7 @@ const defaults = {
     style: 'anime',         // anime | real
     animeModel: '',
     realAsianModel: 'asianjugg_moss',      // 0.16 起默认用读句子的两个 MOSS 模型；老的 asian_realism / lustify_v8 还能选
-    realWestModel: 'gonzalomo_moss',
+    realWestModel: 'lox_realism_xl',
     realRoute: 'auto',      // 真人画风下谁用哪个模型：auto 按人物族裔分 / asian 全用亚裔模型 / west 全用欧美模型
     realAsianElderWest: false, // 真人画风下，33 岁以上的亚裔人物改用欧美模型（亚裔模型画不出熟妇脸）
     saveLocal: true,        // 画好的图转存进酒馆（关掉只留 ComfyUI 的链接，ComfyUI 清图后会裂）
@@ -1234,7 +1234,8 @@ const MODEL_LABELS = {
     lustify_v8: 'Lustify v8（老模型）',
     asianjugg_moss: 'Asians JuggerNauts（推荐，最快，脸好看）',
     jade_moss: 'Jade Moss v1.2（素人脸）',
-    gonzalomo_moss: 'GonzaLomo MOSS v12（推荐）',
+    lox_realism_xl: 'Absolute Realism（推荐，最快，写真感）',
+    retina_moss: 'RETINA NCT MOSS（最听体位，网红脸）',
     moody_moss: 'Moody Moss Mix v7.2（出图最快）',
     paxsinica_moss: 'Moss-PaxSinica V3（东西方的脸都画）',
     realblend_moss: 'Realistic Blend MOSS（脸偏成熟）',
@@ -1250,7 +1251,8 @@ const ANIME_MODELS = ['nova_orange_xl', 'nova_asian_il', 'unholy_desire', 'wai_a
 // 三份列表各管各的：动漫、真人·亚裔、真人·欧美（和其他族裔）
 // PaxSinica 两份都放：作者说它东西方审美都有，实测亚裔、欧美的脸都画得对
 const REAL_ASIAN_ORDER = ['asianjugg_moss', 'jade_moss', 'moody_moss', 'paxsinica_moss', 'asian_realism'];
-const REAL_WEST_ORDER = ['gonzalomo_moss', 'realblend_moss', 'paxsinica_moss', 'lust_klein', 'lustify_v8'];
+// GonzaLomo 12-19 深夜拿掉了（人物错乱太多），欧美默认暂时是 Absolute Realism
+const REAL_WEST_ORDER = ['lox_realism_xl', 'retina_moss', 'realblend_moss', 'paxsinica_moss', 'lust_klein', 'lustify_v8'];
 const REAL_ROUTES = ['auto', 'asian', 'west'];
 
 /** 真人画风下这个人用亚裔模型还是欧美模型。asian = 这个人是不是亚裔（没有画图条目的陌生人是"看着像不像"）。 */
@@ -1259,7 +1261,7 @@ function realModelFor(asian, age = 0) {
     const ok = (id, fb) => (workflowTemplates[id] ? id : fb);
     const route = REAL_ROUTES.includes(s.realRoute) ? s.realRoute : 'auto';
     const useAsian = route === 'asian' || (route === 'auto' && asian && !(s.realAsianElderWest && age >= 33));
-    return useAsian ? ok(s.realAsianModel, 'jade_moss') : ok(s.realWestModel, 'gonzalomo_moss');
+    return useAsian ? ok(s.realAsianModel, 'jade_moss') : ok(s.realWestModel, 'lox_realism_xl');
 }
 
 /** 这个人物用哪个模型画：画风是动漫就用选定的动漫模型；是真人就按族裔分亚裔模型、欧美模型。 */
@@ -1394,7 +1396,7 @@ function injectSettingsPanel() {
     // 0.16 起真人默认换成两个 MOSS 模型。老版本存下来的如果还是当时的默认（没动过），换过来；只换这一次，之后用户选什么就是什么
     if (!s.realDefaultsV16) {
         if (s.realAsianModel === 'asian_realism') s.realAsianModel = 'jade_moss';
-        if (s.realWestModel === 'lustify_v8') s.realWestModel = 'gonzalomo_moss';
+        if (s.realWestModel === 'lustify_v8') s.realWestModel = 'lox_realism_xl';
         s.realDefaultsV16 = true;
         saveSettingsDebounced();
     }
@@ -1405,9 +1407,9 @@ function injectSettingsPanel() {
         saveSettingsDebounced();
     }
     if (!workflowTemplates[s.realAsianModel]) s.realAsianModel = 'jade_moss';
-    if (!workflowTemplates[s.realWestModel]) s.realWestModel = 'gonzalomo_moss';
+    if (!workflowTemplates[s.realWestModel]) s.realWestModel = 'lox_realism_xl';   // 存的是已经拿掉的模型（GonzaLomo）也走这儿
     if (!REAL_ASIAN_ORDER.includes(s.realAsianModel)) s.realAsianModel = 'jade_moss';
-    if (!REAL_WEST_ORDER.includes(s.realWestModel)) s.realWestModel = 'gonzalomo_moss';
+    if (!REAL_WEST_ORDER.includes(s.realWestModel)) s.realWestModel = 'lox_realism_xl';
     if (!REAL_ROUTES.includes(s.realRoute)) s.realRoute = 'auto';
     if (s.style !== 'real') s.style = 'anime';
     host.append(`
