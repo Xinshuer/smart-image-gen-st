@@ -30,7 +30,7 @@ import { buildSceneRequest, parseSceneReply, fallbackScene, cleanMessageText, cl
 import { composeScene, raceInfo } from './lib/scene-compose.js';
 import { isSentenceModel, composePlainSentence, faceHiddenTags, wantsEyeBar, dropEyeBarTags, fixFaceHide, handHidden } from './lib/scene-sentence.js';
 import { recolorPinkInTags, wardrobeFor, PALETTE } from './lib/wardrobe.js';
-import { faceSig, clearBump, FACE_CLASH } from './lib/face-variety.js';
+import { faceSig, clearBump, FACE_CLASH, refPortrait } from './lib/face-variety.js';
 import { buildWearing, recordWear, latestWear, pruneWear } from './lib/wear-state.js';
 import { enqueue, trackBridge, modelSwitched, queueInfo } from './lib/gen-queue.js';
 import { poseToolUrl, poseList, poseGet, poseMenuText, poseMatch, picGuide, isForumOnlyPose } from './lib/pose-tool.js';
@@ -636,8 +636,10 @@ window.smartImageGen = {
             const wearNoScarf = cardWho && /阿拉伯|中东|波斯|土耳其/.test(cardWho.race || '')
                 ? refOutfit.split(',').map(t => t.trim()).filter(t => t && !/(?<![a-z])(hijab|headscarf|head scarf|veil|niqab|mantilla|burqa|chador)(?![a-z])/i.test(t)).join(', ')
                 : refOutfit;
+            // 头像的表情按人分三种（浅笑、抿嘴笑、沉静不笑），不然一排头像全是同一个甜笑（lib/face-variety.js 的 refPortrait）
+            const refLook = cardWho ? refPortrait(cardWho, { salt }) : null;
             const b = cardWho
-                ? composeScene({ who: cardWho, also: null, man: null, level: 'sfw', wear: wearNoScarf, wear2: '', scene: REF_SCENE, caption: REF_CAPTION, faceSalt: salt, faceBump: await netFaceBump(cardWho, salt) }, model)
+                ? composeScene({ who: cardWho, also: null, man: null, level: 'sfw', wear: wearNoScarf, wear2: '', scene: refLook.scene, caption: refLook.caption, faceSalt: salt, faceBump: await netFaceBump(cardWho, salt) }, model)
                 : composePlainSentence({ tags: REF_SCENE, people: [anchorSdPrompt || anchorPrompt], model, level: 'sfw' });
             const _c = window.smartPhone?.findContact?.(characterName);
             const out = await bridge.generate({
