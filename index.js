@@ -1236,6 +1236,8 @@ const MODEL_LABELS = {
     jade_moss: 'Jade Moss v1.2（素人脸）',
     lox_realism_xl: 'Absolute Realism（推荐，最快，写真感）',
     retina_moss: 'RETINA NCT MOSS（最听体位，网红脸）',
+    dirty_moss: 'Dirty Moss V3（听体位，像实拍）',
+    yogi_moss: 'Stable Yogi Realism V2.5（网红娃娃脸，胸有晒痕）',
     moody_moss: 'Moody Moss Mix v7.2（出图最快）',
     paxsinica_moss: 'Moss-PaxSinica V3（东西方的脸都画）',
     realblend_moss: 'Realistic Blend MOSS（脸偏成熟）',
@@ -1252,7 +1254,7 @@ const ANIME_MODELS = ['nova_orange_xl', 'nova_asian_il', 'unholy_desire', 'wai_a
 // PaxSinica 两份都放：作者说它东西方审美都有，实测亚裔、欧美的脸都画得对
 const REAL_ASIAN_ORDER = ['asianjugg_moss', 'jade_moss', 'moody_moss', 'paxsinica_moss', 'asian_realism'];
 // GonzaLomo 12-19 深夜拿掉了（人物错乱太多），欧美默认暂时是 Absolute Realism
-const REAL_WEST_ORDER = ['lox_realism_xl', 'retina_moss', 'realblend_moss', 'paxsinica_moss', 'lust_klein', 'lustify_v8'];
+const REAL_WEST_ORDER = ['lox_realism_xl', 'dirty_moss', 'yogi_moss', 'retina_moss', 'realblend_moss', 'paxsinica_moss', 'lust_klein', 'lustify_v8'];
 const REAL_ROUTES = ['auto', 'asian', 'west'];
 
 /** 真人画风下这个人用亚裔模型还是欧美模型。asian = 这个人是不是亚裔（没有画图条目的陌生人是"看着像不像"）。 */
