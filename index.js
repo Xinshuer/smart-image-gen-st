@@ -35,6 +35,7 @@ import { buildWearing, recordWear, latestWear, pruneWear } from './lib/wear-stat
 import { enqueue, trackBridge, modelSwitched, queueInfo } from './lib/gen-queue.js';
 import { poseToolUrl, poseList, poseGet, poseMenuText, poseMatch, picGuide, isForumOnlyPose } from './lib/pose-tool.js';
 import { matchOutfit, splitTags } from './lib/outfit-match.js';
+import { menCount, buildPlanRequest, parsePlanReply, fallbackKind, pickStaged } from './lib/shot-plan.js';
 import { HOSTS } from './lib/hosts.js';
 
 const EXT = 'smart-image-gen';
@@ -526,6 +527,10 @@ window.smartImageGen = {
         if (!m) throw new Error('Invalid pic tag');
         const aiPrompt = m[1];
 
+        // 0.23.0 卡里有画图条目的人同框（合影、多女一男）：长相和衣着照条目，姿势照姿势库
+        const viaCard = await groupPicViaCard({ picTag, aiPrompt, subjects, contacts, hint });
+        if (viaCard) return viaCard;
+
         // 对每个 subject 解析 anchor + 抽核心 5-7 tag
         // 跳过没 anchor 的成员（应在 UI 层已被 disabled，但兜底）
         const memberCoreList = subjects
@@ -692,6 +697,7 @@ window.smartImageGen = {
             daily: [['stand_front', '站着，正面对镜头', 'cowboy shot, standing, facing viewer, looking at viewer'], ['sit_chair', '坐着，正面', 'sitting, on chair, crossed legs, looking at viewer'], ['candid_walk_back', '走在前面回头', 'walking, from behind, looking back, full body, street']],
             selfie: [['selfie', '举着手机自拍', 'selfie, from above, upper body, looking at viewer'], ['mirror_selfie', '对着镜子自拍', 'mirror selfie, holding phone, standing, cowboy shot']],
             private: [['mirror_underwear', '对镜自拍，只穿内衣', 'mirror selfie, underwear only, standing, holding phone'], ['mirror_nude', '对镜自拍，脱光了', 'mirror selfie, completely nude, standing, holding phone, breasts, nipples, pussy'], ['spread_m', '张开腿', 'sitting, m legs, spread legs, pussy, nude']],
+            mast: [['masturbate', '仰躺自慰，手伸在腿间', 'masturbation, fingering, lying, on back, spread legs, hand between legs, pussy, pussy juice, from above'], ['mast_breasts_only', '两只手揉着自己的奶子', 'masturbation, grabbing own breast, nipple tweak, breasts, nipples, topless, upper body'], ['mast_after_spent', '自慰事后瘫着', 'after masturbation, lying, on back, spread legs, nude, pussy, pussy juice, wet spot, sweat, from above']],
             sex: [['missionary_pov', '正常位', '1boy, pov, missionary, sex, vaginal, lying, on back, spread legs, from above, penis, hetero'], ['cowgirl_pov', '女上位', '1boy, pov, cowgirl position, girl on top, sex, vaginal, from below, hetero'], ['after_creampie', '事后', 'after sex, cum in pussy, cumdrip, lying, on back, spread legs, pussy, from above']],
         };
         const pickN = (arr, k) => arr.map(x => [Math.random(), x]).sort((a, b) => a[0] - b[0]).map(x => x[1]).slice(0, k);
@@ -703,6 +709,7 @@ window.smartImageGen = {
             const isSelfie = (p) => /^(selfie|mirror)/.test(p.key);
             if (kind === 'selfie') pool = all.filter(p => isSelfie(p) && p.level === 'sfw');
             else if (kind === 'private') pool = all.filter(p => !p.man && (p.group === 'tease' || p.group === 'solo') && !isForumOnlyPose(p.key));
+            else if (kind === 'mast') pool = all.filter(p => p.group === 'mast' || (p.group === 'solo' && /^(masturbate|self_finger|selfie_finger)/.test(p.key)));
             else if (kind === 'sex') pool = all.filter(p => p.man && ['fore', 'sex', 'oral', 'after'].includes(p.group)).concat(all.filter(p => p.group === 'after' && !p.man)).filter(p => !isForumOnlyPose(p.key));
             else pool = all.filter(p => p.group === 'daily' && p.level === 'sfw' && !/^sneak_/.test(p.key) && !/barbell|dumbbell|treadmill|yoga|squat_rack/.test(p.key));
         } catch { pool = []; }
@@ -714,13 +721,92 @@ window.smartImageGen = {
         }
         if (!out.length) {
             for (const [pose, zh, tags] of pickN(FALLBACK[kind] || FALLBACK.daily, n)) {
-                const level = kind === 'sex' || /nude|pussy/.test(tags) ? 'explicit' : kind === 'private' ? 'suggestive' : 'sfw';
+                const level = kind === 'sex' || kind === 'mast' || /nude|pussy/.test(tags) ? 'explicit' : kind === 'private' ? 'suggestive' : 'sfw';
                 out.push({ pose, zh, tags, level, man: /1boy/.test(tags), outfit: outfitOf({ level, tags }) });
             }
         }
         // 要的张数比挑得出的姿势多：从头再轮一遍
         for (let i = 0; out.length < n && out.length; i++) out.push({ ...out[i % out.length] });
         return out.slice(0, n);
+    },
+
+    /**
+     * 0.23.0 他叫她发帖、没附图：照他说的话从姿势库里排 n 张（1 / 3 / 6 / 9）。
+     * 回 [{pose, zh, tags, outfit, level, man}]；outfit 是她那几套衣着的名字（不穿的是 ''，tags 里带 completely nude）。
+     * 模型没排出来、姿势库连不上时，照他话里的词挑一种相册顶上（albumShots）。
+     * @param {object} o
+     * @param {string} o.who 人名  @param {string} o.text 他的原话  @param {number} o.n 张数
+     * @param {string} o.platform moments | forum | xhs | dark
+     */
+    async planShots({ who = '', text = '', n = 3, platform = 'moments' } = {}) {
+        const count = Math.max(1, Math.min(9, Number(n) || 3));
+        const ctx = getContext();
+        let card = null;
+        try { card = findWoman(await loadAnchors(), who); } catch { /* 没有世界书 */ }
+        const outfits = card?.outfits || {};
+        const outfitNames = Object.keys(outfits);
+        let out = [];
+        try {
+            await ensureComfy();
+            const list = await poseList(sigPoseUrl());
+            if (list?.poses?.length) {
+                // 匿名论坛、他话里带露骨词的：给露出、自慰、亲热那几组；别的只给日常和撩人
+                const hot = platform === 'dark' ? `${text} 小穴` : text;
+                const menu = poseMenuText(list, { text: hot || '日常' });
+                const req = buildPlanRequest({ name: who, userName: ctx.name1 || '他', outfits, text, n: count, platform, menu });
+                const whole = (t) => String(t ?? '').replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
+                const raw = await ctx.generateRaw({ prompt: whole(req.user), systemPrompt: whole(req.system), responseLength: 4000 });
+                const picked = parsePlanReply(raw, { poseKeys: new Set(list.poses.map(p => p.key)), outfitNames, n: count });
+                if (!picked.length) console.warn(`[${EXT}] 排照片：模型回的不是能用的 JSON`, raw);
+                for (const it of picked) {
+                    const p = await poseGet(sigPoseUrl(), it.pose);
+                    if (!p?.tags) continue;
+                    // 朋友圈：他没明说要露，露点和做爱的姿势不要
+                    if (platform === 'moments' && p.level === 'explicit' && fallbackKind(text) === 'daily') continue;
+                    const bare = it.nude || (p.level === 'explicit' && !it.outfit && /(?<![a-z])(nude|completely nude)(?![a-z])/.test(p.tags));
+                    const tags = cleanTags([p.tags, it.extra.join(', '), bare ? 'completely nude' : ''].filter(Boolean).join(', '));
+                    out.push({ pose: p.key, zh: it.zh || p.name, tags, outfit: bare ? '' : (it.outfit || outfitNames[0] || ''), level: p.level, man: !!p.man });
+                }
+            }
+        } catch (e) {
+            console.warn(`[${EXT}] 排照片时出错，照他话里的词挑一种相册顶上`, e);
+        }
+        if (out.length < count) {
+            const have = new Set(out.map(x => x.pose));
+            const more = await window.smartImageGen.albumShots(fallbackKind(text, platform), count);
+            for (const sh of more) {
+                if (out.length >= count) break;
+                if (have.has(sh.pose)) continue;
+                have.add(sh.pose);
+                out.push({ ...sh, tags: sh.outfit || /(?<![a-z])(nude|completely nude)(?![a-z])/.test(sh.tags) || sh.level === 'sfw' ? sh.tags : `${sh.tags}, completely nude` });
+            }
+        }
+        console.log(`[${EXT}] 排照片 ${who}｜${platform}｜要 ${count} 张，排出 ${out.length} 张：${out.map(x => x.pose).join('、')}`);
+        return out.slice(0, count);
+    },
+
+    /**
+     * 0.23.0 群里的多人照片：从姿势库"多人"那一组里按先后（开头、中间、收尾）挑 n 张。
+     * cast：ffm 两女一男 / fffm 三女一男 / mmf 一女两男 / mmmf 一女一群男人。
+     * 回 [{pose, zh, tags, cast, level}]；姿势库连不上回 []。
+     */
+    async castShots(cast = 'ffm', n = 3) {
+        try {
+            await ensureComfy();
+            const list = await poseList(sigPoseUrl(), { force: true });
+            const all = (list?.poses || []).filter(p => p.cast);
+            // 三女一男的姿势少，不够的拿两女一男的补；一女两男没有收尾的，拿"一群男人"里射了以后的那几张补
+            let pool = all.filter(p => p.cast === cast);
+            const full = [];
+            for (const p of pool) { const d = await poseGet(sigPoseUrl(), p.key); if (d?.tags) full.push({ ...p, tags: d.tags }); }
+            if (cast === 'mmf') {
+                for (const p of all.filter(x => x.cast === 'mmmf')) { const d = await poseGet(sigPoseUrl(), p.key); if (d?.tags && /bukkake|after gangbang/.test(d.tags)) full.push({ ...p, tags: d.tags }); }
+            }
+            return pickStaged(full, Math.max(1, Math.min(6, Number(n) || 3))).map(p => ({ pose: p.key, zh: p.name.replace(/^[^：]*：/, ''), tags: p.tags, cast: p.cast, level: p.level }));
+        } catch (e) {
+            console.warn(`[${EXT}] 多人的姿势没取到`, e);
+            return [];
+        }
     },
 
     /** smart-phone 里换了生图模型：这边的画风跟着走（聊天楼层上的调色板按钮也用同一套）。 */
@@ -841,6 +927,79 @@ async function netFaceBump(who, salt) {
 }
 
 /**
+ * 0.23.0 几个人同框的图（群里的合影、多女一男）：这几个人里卡里有画图条目的女人不少于两个时走这里——
+ * 头一个当主角（长相写全），第二、第三个带最认得出的几样；衣服各穿各上回记下的那一套（没记过就平时那一身衣服），
+ * 画面写了脱光的都脱光；姿势照 pic 标签上的 pose，没有就拿 tag 去姿势库配（库里"多人"那一组）。
+ * @returns {Promise<string|null>} 图的地址；人不够两个返回 null（调用方走老路）
+ */
+async function groupPicViaCard({ picTag, aiPrompt, subjects = [], contacts = [], hint = {} }) {
+    let anchors = [];
+    try { anchors = await loadAnchors(); } catch { return null; }
+    const women = [];
+    for (const n of subjects) {
+        const a = findWoman(anchors, n);
+        if (a && !a.male && !women.includes(a)) women.push(a);
+    }
+    if (women.length < 2) return null;
+    const [who, also, also2 = null] = women;
+
+    const raw = String(aiPrompt || '').replace(/@@STAGE:[^@]*@@/gi, '').toLowerCase();
+    const castAttr = ((picTag.match(/\scast\s*=\s*"([^"]*)"/i) || [])[1] || '').trim();
+    const tags = cleanTags(dropEyeBarTags(raw));
+    const nude = /(?<![a-z])(completely nude|nude|naked)(?![a-z])/.test(tags);
+    const wearOf = (w) => {
+        if (nude) return 'completely nude';
+        const names = Object.keys(w.outfits);
+        const last = phoneWearGet(w.name)?.outfit || '';
+        const o = (last && w.outfits[last]) ? last : (names[0] || '');
+        return o ? w.outfits[o] : '';
+    };
+    const wear = wearOf(who), wear2 = wearOf(also), wear3 = also2 ? wearOf(also2) : '';
+    const menN = menCount(raw, castAttr);
+    const man = menN ? { name: 'user', base: '', male: true, user: true } : null;
+    const all = `${wear}, ${tags}`;
+    const level = PHONE_EXPLICIT.test(all) ? 'explicit' : PHONE_SUGGESTIVE.test(all) ? 'suggestive' : 'sfw';
+    const c = contacts.find(x => x.name === who.name) || window.smartPhone?.findContact?.(who.name);
+    const hasLook = !!c?.anchor?.referenceImage || !!c?.anchor?.refs?.[c?.anchor?.refKey]?.lost;
+    const faceSalt = hasLook ? (c.anchor.face ?? c.anchor.seed ?? 0) : 0;
+    const scene = { who, also, also2, man, men: menN, level, outfit: '', wear, wear2, wear3, scene: tags || 'group photo, looking at viewer', caption: '', faceSalt, faceBump: await netFaceBump(who, faceSalt) };
+
+    const model = phoneModel(who);
+    await ensureComfy();
+    const order = ['sfw', 'suggestive', 'explicit'];
+    const poseKey = ((picTag.match(/\spose\s*=\s*"([^"]*)"/i) || [])[1] || '').trim();
+    let p = poseKey ? await poseGet(sigPoseUrl(), poseKey) : null;
+    if (!p?.caption && isSentenceModel(model) && tags) {
+        const head = [also2 ? '3girls' : '2girls', menN >= 3 ? 'multiple boys' : menN === 2 ? '2boys' : menN === 1 ? '1boy' : ''].filter(Boolean).join(', ');
+        p = await poseMatch(sigPoseUrl(), { tags: `${head}, ${tags}`, level, man: !!man });
+    }
+    if (p?.caption) {
+        scene.pose = p.key || poseKey;
+        scene.frame = p.frame || '';
+        scene.canvas = p.canvas || '';
+        scene.poseTags = p.tags || '';
+        if (p.man && !scene.man) { scene.man = { name: 'user', base: '', male: true, user: true }; scene.men = 1; }
+        if (order.indexOf(p.level) > order.indexOf(scene.level)) scene.level = p.level;
+        if (isSentenceModel(model)) {
+            const used = new Set(String(p.tags || '').split(',').map(t => t.trim()));
+            const rest = tags.split(', ').filter(t => t && !used.has(t));
+            scene.caption = `${p.caption}${rest.length ? ` Other details: ${rest.join(', ')}.` : ''}`;
+        }
+    }
+    const built = composeScene(scene, model);
+    console.log(`[${EXT}] 手机配图（同框）${women.map(w => w.name).join('、')}${menN ? `＋${menN >= 3 ? '几个' : menN}男` : ''}｜${MODEL_LABELS[model] || model}｜${scene.level}${scene.pose ? `｜姿势：${scene.pose}` : ''}｜${tags}`);
+    const bridge = trackBridge(new ComfyUIBridge({ baseUrl: await ensureComfy() }));
+    const { imageUrl } = await bridge.generate({
+        model, positive: built.positive, negative: built.negative, width: built.width, height: built.height,
+        steps: built.steps, cfg: built.cfg, sampler: built.sampler, scheduler: built.scheduler,
+        seed: Number(globalThis.__sigDebug?.seed) || null, denoise: 1.0,
+        pathContext: { worldbookName: c?.bookName || currentBookName(), characterName: women.map(w => w.name).join('+').slice(0, 60), category: 'group_photo' },
+        lorasApplied: built.lorasApplied,
+    });
+    return imageUrl;
+}
+
+/**
  * 手机里某个联系人发的图，卡里有她的画图条目：长相和衣着用条目的，聊天模型写的 tag 当画面。
  * 她穿哪一套：pic 标签上的 outfit 属性 → 没写、tag 里也没写别的衣服，就接着穿上回记下的那一套 → 都没有就平时那一身衣服。
  * @returns {Promise<string|null>} 图的地址；卡里没有这个人返回 null（调用方走老路）
@@ -900,14 +1059,16 @@ async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw }) {
 
     const all = `${wear}, ${tags}`;
     const level = forceSfw ? 'sfw' : PHONE_EXPLICIT.test(all) ? 'explicit' : PHONE_SUGGESTIVE.test(all) ? 'suggestive' : 'sfw';
-    const man = !forceSfw && /(?<![a-z])(1boy|hetero|penis|fellatio|paizuri|handjob|footjob)(?![a-z])/.test(raw)
-        ? { name: 'user', base: '', male: true, user: true } : null;
+    // 男人有几个（多男一女：2boys、gangbang、spitroast 这类；pic 标签上的 cast="mmf" 也算）
+    const castAttr = ((picTag.match(/\scast\s*=\s*"([^"]*)"/i) || [])[1] || '').trim();
+    const menN = forceSfw ? 0 : menCount(raw, castAttr);
+    const man = menN ? { name: 'user', base: '', male: true, user: true } : null;
     // 脸型五官跟着她现在这张形象的种子走（没抽过形象就只按名字）
     // 形象的图在电脑上被删了、还没重画的（refs 里那一条标着 lost）：种子和脸的配法还留着，照原来的脸画
     const hasLook = !!contact?.anchor?.referenceImage || !!contact?.anchor?.refs?.[contact?.anchor?.refKey]?.lost;
     // 每个画图模型的形象是隔离的：换了模型、这个模型下还没抽过，就按名字配（0），不拿别的模型下的
     const faceSalt = hasLook ? (contact.anchor.face ?? contact.anchor.seed ?? 0) : 0;
-    const scene = { who, also: null, man, level, outfit, wear, wear2: '', scene: tags || DIRECT_SCENE, caption: '', faceSalt, faceBump: await netFaceBump(who, faceSalt) };
+    const scene = { who, also: null, man, men: menN, level, outfit, wear, wear2: '', scene: tags || DIRECT_SCENE, caption: '', faceSalt, faceBump: await netFaceBump(who, faceSalt) };
 
     const model = phoneModel(who);
     await ensureComfy();
@@ -919,6 +1080,8 @@ async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw }) {
         scene.frame = fixedPose.frame || '';
         scene.canvas = fixedPose.canvas || '';
         scene.poseTags = fixedPose.tags || '';
+        if (fixedPose.man && !scene.man) { scene.man = { name: 'user', base: '', male: true, user: true }; scene.men = 1; }
+        if (fixedPose.cast === 'mmf' || fixedPose.cast === 'mmmf') scene.men = fixedPose.cast === 'mmf' ? 2 : 3;
         // 姿势本身是露出的，尺度跟上（不然"手伸进内裤"这类 tag 里没有露骨词的，会被当成日常照、加上"衣着整齐"那句）
         const order = ['sfw', 'suggestive', 'explicit'];
         if (!forceSfw && order.indexOf(fixedPose.level) > order.indexOf(scene.level)) scene.level = fixedPose.level;
@@ -930,7 +1093,7 @@ async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw }) {
     }
     // 读句子的模型：按这串 tag 去电脑上的姿势库配一段姿势的句子，剩下的 tag 跟在后面
     if (isSentenceModel(model) && tags && !scene.caption) {
-        const p = await poseMatch(sigPoseUrl(), { tags, level, man: !!man });
+        const p = await poseMatch(sigPoseUrl(), { tags: menN >= 2 ? `${menN === 2 ? '2boys' : 'multiple boys'}, ${tags}` : tags, level, man: !!man });
         if (p?.caption) {
             const used = new Set(String(p.tags || '').split(',').map(t => t.trim()));
             const rest = tags.split(', ').filter(t => !used.has(t));
