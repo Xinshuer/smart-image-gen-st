@@ -148,3 +148,11 @@ except Exception as e:  # noqa: BLE001
     print(f"[sig_cleanup] 黑条遮眼的节点没装上：{e}")
     NODE_CLASS_MAPPINGS = {}
     NODE_DISPLAY_NAME_MAPPINGS = {}
+
+# 一批图的提示词先一次编完再连着画（condcache.py）
+try:
+    from . import condcache as _condcache
+    NODE_CLASS_MAPPINGS = {**NODE_CLASS_MAPPINGS, **_condcache.NODE_CLASS_MAPPINGS}
+    NODE_DISPLAY_NAME_MAPPINGS = {**NODE_DISPLAY_NAME_MAPPINGS, **_condcache.NODE_DISPLAY_NAME_MAPPINGS}
+except Exception as e:  # noqa: BLE001
+    print(f"[sig_cleanup] 提示词先编的节点没装上：{e}")

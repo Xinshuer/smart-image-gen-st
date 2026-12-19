@@ -31,8 +31,12 @@ import { composeScene, raceInfo } from './lib/scene-compose.js';
 import { isSentenceModel, composePlainSentence, faceHiddenTags, wantsEyeBar, dropEyeBarTags, fixFaceHide, handHidden } from './lib/scene-sentence.js';
 import { recolorPinkInTags, wardrobeFor, PALETTE } from './lib/wardrobe.js';
 import { faceSig, clearBump, FACE_CLASH, refPortrait } from './lib/face-variety.js';
+import { isManLook, manPerson, manWear, manRefPortrait, tagsHaveWoman, tagsHaveMan } from './lib/man-look.js';
 import { buildWearing, recordWear, latestWear, pruneWear } from './lib/wear-state.js';
 import { enqueue, trackBridge, modelSwitched, queueInfo } from './lib/gen-queue.js';
+import { notePic, dropPic, drawWarm } from './lib/cond-warm.js';
+import { noteCleanCopy, unmaskCheck, unmaskRedraw } from './lib/unmask.js';
+import { drawInfo, onDrawChange, stopAllDrawing, mountStopRow } from './lib/stop-all.js';
 import { poseToolUrl, poseList, poseGet, poseMenuText, poseMatch, picGuide, isForumOnlyPose } from './lib/pose-tool.js';
 import { matchOutfit, splitTags } from './lib/outfit-match.js';
 import { menCount, buildPlanRequest, parsePlanReply, fallbackKind, pickStaged } from './lib/shot-plan.js';
@@ -212,6 +216,8 @@ async function onMessageReceived() {
             const newImgTag = `<img src="${imageUrl}" class="smart-imgen-result" data-prompt="${escapeAttr(aiPrompt)}" data-intent="${intent.level}">`;
             msg.mes = msg.mes.replace(tag, newImgTag);
         } catch (err) {
+            // 点了"停止所有画图"：标签换成"停了，没画"，不弹错（这一楼后面的图用的是同一个连接，也都停了）
+            if (err?.stopped) { msg.mes = msg.mes.replace(tag, '<span class="smart-imgen-error">[停了，没画]</span>'); continue; }
             console.error(`[${EXT}] generation failed:`, err);
             toastr.error(`生图失败: ${err.message || err}`);
             // Replace with error placeholder so the broken tag doesn't keep retrying
@@ -403,7 +409,8 @@ window.smartImageGen = {
             const chatId2 = ctx2.chatId || 'default';
             const existing = window.smartPhone.getStrangerAnchor(chatId2, hint.from);
             if (existing && existing.core) {
-                strangerCore = existing.core;
+                // 男的陌生人：抽出来的核心 tag 里没有 1boy，补上（不然下面拼的句子不说他是男人）
+                strangerCore = existing.kind === 'fictional_male' && !isManLook(existing.core) ? `1boy, ${existing.core}` : existing.core;
                 window.smartPhone.incrementStrangerAppearCount?.(chatId2, hint.from);
             } else {
                 // 首次：识别 kind + 抽取 core + 缓存
@@ -413,7 +420,7 @@ window.smartImageGen = {
                     window.smartPhone.saveStrangerAnchor?.(chatId2, hint.from, {
                         kind, core, picTagSource: aiPrompt,
                     });
-                    strangerCore = core;
+                    strangerCore = kind === 'fictional_male' ? `1boy, ${core}` : core;
                 }
             }
         }
@@ -474,6 +481,8 @@ window.smartImageGen = {
             userText, // v0.11.19 intent 分类 + 历史复合上下文
             // v0.11.21 LoRA trigger 严格只看本回合，防止跨回合 dogeza 等 LoRA 误粘连
             loraTriggerText: getLatestUserMessage(ctx.chat),
+            // 画的是个男人（陌生人的长相写了 1boy、画面里没有女人）：不用 (1girl) 和女人身材那一套
+            male: isManLook(effectiveAnchor) && !tagsHaveWoman(aiPrompt),
         });
 
         // v0.11.19 LoRA toast + DMD2 提示
@@ -541,7 +550,8 @@ window.smartImageGen = {
                 if (c) {
                     const sd = c.anchor?.sdPrompt || c.anchor?.prompt || '';
                     const core = extractCoreAppearance(sd);
-                    if (core) return { name: c.name, core };
+                    // 抽核心 tag 时 1boy 会丢：男人记下来，拼的时候写明是男人
+                    if (core) return { name: c.name, core, male: isManLook(c.anchor?.prompt || sd) };
                 }
                 // v0.10.0 fallback: contact 找不到 → 查 strangerAnchors（合影含临时 NPC）
                 if (window.smartPhone?.getStrangerAnchor) {
@@ -574,7 +584,7 @@ window.smartImageGen = {
         const bridge = trackBridge(new ComfyUIBridge({ baseUrl }));
 
         if (isSentenceModel(model)) {
-            const g = composePlainSentence({ tags: aiPrompt, people: memberCoreList.map(m => m.core), model, level: intent.level });
+            const g = composePlainSentence({ tags: aiPrompt, people: memberCoreList.map(m => (m.male ? `1boy, ${m.core}` : m.core)), model, level: intent.level });
             const { imageUrl: gUrl } = await bridge.generate({
                 model, positive: g.positive, negative: g.negative, width: g.width, height: g.height, steps: g.steps, cfg: g.cfg,
                 sampler: g.sampler, scheduler: g.scheduler, seed: null, denoise: 1.0,
@@ -583,9 +593,9 @@ window.smartImageGen = {
             return gUrl;
         }
 
-        // 性别推测：从所有 member core 里看 1boy/1girl 比例
-        // 简化版：默认 all_female (后续可由 anchor 标志位指定)
-        const genderHint = 'all_female';
+        // 性别：成员里有男人（长相写了 1boy 的）就不是"全是女人"
+        const nMen = memberCoreList.filter(m => m.male).length;
+        const genderHint = !nMen ? 'all_female' : nMen === memberCoreList.length ? 'all_male' : 'mixed';
 
         const built = buildGroupPrompt({
             aiPrompt,
@@ -621,8 +631,10 @@ window.smartImageGen = {
     /** Called by smart-phone settings to make a per-character reference image */
     async generateReferenceImage({ characterName, anchorPrompt, anchorSdPrompt = '', existingSeed = null, faceSalt = null }) {
         // 卡里有她的画图条目时，人设图也按条目画（长相、年龄、族裔、平时那一身衣服），真人模型按族裔分
+        // 男人（卡里写了"性别: 男"的、男网友、长相写了 1boy 的）也走这条路，composeScene 里男人单走一套（lib/man-look.js）。
+        // 原来这里只认女人，男人掉到下面"没有画图条目"的老路上，拼出来一个字都没说他是男人，画成了女人（12-19）
         let cardWho = null;
-        try { cardWho = findWoman(await loadAnchors(), characterName); } catch { /* 没有世界书 */ }
+        try { const all = await loadAnchors(); cardWho = findWoman(all, characterName) || manOfContact(all, characterName, anchorSdPrompt || anchorPrompt); } catch { /* 没有世界书 */ }
         const model = phoneModel(cardWho, /blonde|caucasian|european|american|latina|dark skin/i.test(anchorPrompt || ''));
         const baseUrl = await ensureComfy();
         const bridge = trackBridge(new ComfyUIBridge({ baseUrl }));
@@ -637,12 +649,12 @@ window.smartImageGen = {
         const salt = faceSalt == null ? existingSeed : faceSalt;
         if (isSentenceModel(model) || cardWho) {
             // 阿拉伯裔的形象图不戴头巾、面纱（12-18 用户定的）
-            const refOutfit = cardWho ? refWear(Object.values(cardWho.outfits)[0] || '') : '';
+            const refOutfit = cardWho ? refWear((cardWho.male ? manWear(cardWho, { upperOnly: true }) : Object.values(cardWho.outfits)[0]) || '') : '';
             const wearNoScarf = cardWho && /阿拉伯|中东|波斯|土耳其/.test(cardWho.race || '')
                 ? refOutfit.split(',').map(t => t.trim()).filter(t => t && !/(?<![a-z])(hijab|headscarf|head scarf|veil|niqab|mantilla|burqa|chador)(?![a-z])/i.test(t)).join(', ')
                 : refOutfit;
             // 头像的表情按人分三种（浅笑、抿嘴笑、沉静不笑），不然一排头像全是同一个甜笑（lib/face-variety.js 的 refPortrait）
-            const refLook = cardWho ? refPortrait(cardWho, { salt }) : null;
+            const refLook = cardWho ? (cardWho.male ? manRefPortrait(cardWho, { salt }) : refPortrait(cardWho, { salt })) : null;
             const b = cardWho
                 ? composeScene({ who: cardWho, also: null, man: null, level: 'sfw', wear: wearNoScarf, wear2: '', scene: refLook.scene, caption: refLook.caption, faceSalt: salt, faceBump: await netFaceBump(cardWho, salt) }, model)
                 : composePlainSentence({ tags: REF_SCENE, people: [anchorSdPrompt || anchorPrompt], model, level: 'sfw' });
@@ -689,19 +701,23 @@ window.smartImageGen = {
 
     /**
      * 相册里的照片：按种类从姿势库里随机挑 count 个姿势，回 [{pose, zh, tags, outfit, level, man}]。
-     * kind：daily 日常 / selfie 自拍 / private 私房 / sex 亲热。姿势库连不上时用内置的几个。
+     * kind：daily 日常 / selfie 自拍 / private 私房 / sex 亲热 / mast 自慰 / expose 在外面（露出、在外面干、当众）/ sm 电击土下座。
+     * 姿势库连不上时用内置的几个。
      */
     async albumShots(kind = 'daily', count = 3) {
-        const n = Math.max(1, Math.min(9, Number(count) || 1));
+        const n = Math.max(1, Math.min(12, Number(count) || 1));      // 匿名论坛叫她发帖一律 12 张，planShots 拿它补
         const FALLBACK = {
             daily: [['stand_front', '站着，正面对镜头', 'cowboy shot, standing, facing viewer, looking at viewer'], ['sit_chair', '坐着，正面', 'sitting, on chair, crossed legs, looking at viewer'], ['candid_walk_back', '走在前面回头', 'walking, from behind, looking back, full body, street']],
             selfie: [['selfie', '举着手机自拍', 'selfie, from above, upper body, looking at viewer'], ['mirror_selfie', '对着镜子自拍', 'mirror selfie, holding phone, standing, cowboy shot']],
             private: [['mirror_underwear', '对镜自拍，只穿内衣', 'mirror selfie, underwear only, standing, holding phone'], ['mirror_nude', '对镜自拍，脱光了', 'mirror selfie, completely nude, standing, holding phone, breasts, nipples, pussy'], ['spread_m', '张开腿', 'sitting, m legs, spread legs, pussy, nude']],
             mast: [['masturbate', '仰躺自慰，手伸在腿间', 'masturbation, fingering, lying, on back, spread legs, hand between legs, pussy, pussy juice, from above'], ['mast_breasts_only', '两只手揉着自己的奶子', 'masturbation, grabbing own breast, nipple tweak, breasts, nipples, topless, upper body'], ['mast_after_spent', '自慰事后瘫着', 'after masturbation, lying, on back, spread legs, nude, pussy, pussy juice, wet spot, sweat, from above']],
             sex: [['missionary_pov', '正常位', '1boy, pov, missionary, sex, vaginal, lying, on back, spread legs, from above, penis, hetero'], ['cowgirl_pov', '女上位', '1boy, pov, cowgirl position, girl on top, sex, vaginal, from below, hetero'], ['after_creampie', '事后', 'after sex, cum in pussy, cumdrip, lying, on back, spread legs, pussy, from above']],
+            expose: [['expose_skirt_street', '夜里街边，他在旁边掀起她的裙子', '1boy, exhibitionism, public indecency, skirt lift, lifted by another, panties, standing, street, outdoors, night, faceless male, hetero'], ['pubsex_alley_behind', '小巷里扶着墙被后入', '1boy, public sex, exhibitionism, standing sex, sex from behind, vaginal, bent over, against wall, alley, outdoors, night, from side, faceless male, hetero'], ['crowd_flash_street', '街上当着一堆路人拉开大衣', 'crowd, onlookers, people watching, exhibitionism, public nudity, flashing, open coat, naked coat, breasts, nipples, pussy, standing, street, outdoors, full body']],
+            sm: [['dogeza_nude', '全裸土下座', 'dogeza, completely nude, kneeling, bowing, head down, hands on floor, on floor, from above, full body'], ['shock_clamps_kneel', '反绑着跪着，奶头上夹着通电的乳夹', 'bdsm, nipple clamps, electrodes, wires, electric shock, bondage, bound wrists, arms behind back, kneeling, completely nude, breasts, nipples']],
         };
         const pickN = (arr, k) => arr.map(x => [Math.random(), x]).sort((a, b) => a[0] - b[0]).map(x => x[1]).slice(0, k);
-        const outfitOf = (p) => (p.level === 'sfw' ? '平时' : p.level === 'suggestive' ? (/underwear|lingerie/.test(p.tags || '') ? '内衣' : '私下') : (/(?<![a-z])(nude|completely nude)(?![a-z])/.test(p.tags || '') ? '' : '私下'));
+        // 在外面露、在外面干的：穿着平时出门的那一身衣服（掀起、拨开、掏出来照 tag 画）；脱光了的不穿
+        const outfitOf = (p) => (p.group === 'expose' ? (/(?<![a-z])(completely nude|naked coat)(?![a-z])/.test(p.tags || '') ? '' : '平时') : p.level === 'sfw' ? '平时' : p.level === 'suggestive' ? (/underwear|lingerie/.test(p.tags || '') ? '内衣' : '私下') : (/(?<![a-z])(nude|completely nude)(?![a-z])/.test(p.tags || '') ? '' : '私下'));
         let pool = [];
         try {
             const list = await poseList(sigPoseUrl());
@@ -711,6 +727,7 @@ window.smartImageGen = {
             else if (kind === 'private') pool = all.filter(p => !p.man && (p.group === 'tease' || p.group === 'solo') && !isForumOnlyPose(p.key));
             else if (kind === 'mast') pool = all.filter(p => p.group === 'mast' || (p.group === 'solo' && /^(masturbate|self_finger|selfie_finger)/.test(p.key)));
             else if (kind === 'sex') pool = all.filter(p => p.man && ['fore', 'sex', 'oral', 'after'].includes(p.group)).concat(all.filter(p => p.group === 'after' && !p.man)).filter(p => !isForumOnlyPose(p.key));
+            else if (kind === 'expose' || kind === 'sm') pool = all.filter(p => p.group === kind && !isForumOnlyPose(p.key));
             else pool = all.filter(p => p.group === 'daily' && p.level === 'sfw' && !/^sneak_/.test(p.key) && !/barbell|dumbbell|treadmill|yoga|squat_rack/.test(p.key));
         } catch { pool = []; }
         const out = [];
@@ -721,8 +738,8 @@ window.smartImageGen = {
         }
         if (!out.length) {
             for (const [pose, zh, tags] of pickN(FALLBACK[kind] || FALLBACK.daily, n)) {
-                const level = kind === 'sex' || kind === 'mast' || /nude|pussy/.test(tags) ? 'explicit' : kind === 'private' ? 'suggestive' : 'sfw';
-                out.push({ pose, zh, tags, level, man: /1boy/.test(tags), outfit: outfitOf({ level, tags }) });
+                const level = ['sex', 'mast', 'expose', 'sm'].includes(kind) || /nude|pussy/.test(tags) ? 'explicit' : kind === 'private' ? 'suggestive' : 'sfw';
+                out.push({ pose, zh, tags, level, man: /1boy/.test(tags), outfit: outfitOf({ level, tags, group: kind === 'expose' ? 'expose' : '' }) });
             }
         }
         // 要的张数比挑得出的姿势多：从头再轮一遍
@@ -739,7 +756,7 @@ window.smartImageGen = {
      * @param {string} o.platform moments | forum | xhs | dark
      */
     async planShots({ who = '', text = '', n = 3, platform = 'moments' } = {}) {
-        const count = Math.max(1, Math.min(9, Number(n) || 3));
+        const count = Math.max(1, Math.min(12, Number(n) || 3));      // 匿名论坛一律 12 张
         const ctx = getContext();
         let card = null;
         try { card = findWoman(await loadAnchors(), who); } catch { /* 没有世界书 */ }
@@ -829,7 +846,18 @@ window.smartImageGen = {
     const rawPic = api.generateFromPicTag.bind(api);
     const rawGroup = api.generateGroupPicTag.bind(api);
     const rawRef = api.generateReferenceImage.bind(api);
-    api.generateFromPicTag = (tag, opt) => enqueue(() => rawPic(tag, opt), { restart: true, label: '手机配图' });
+    // 先编后画（lib/cond-warm.js）：一帖的图是同一刻排上来的，轮到头一张时把排着的几张的提示词一次编完，再连着画
+    const warmDeps = {
+        ensureComfy: () => ensureComfy(),
+        snapshot: () => JSON.stringify(getContext().chatMetadata?.sig_wear_phone || null),
+        restore: (snap) => { const meta = getContext().chatMetadata; if (meta && snap !== undefined) { const v = JSON.parse(snap); if (v) meta.sig_wear_phone = v; else delete meta.sig_wear_phone; } },
+    };
+    api.generateFromPicTag = (tag, opt) => {
+        const it = notePic(rawPic, tag, opt);
+        const p = enqueue(() => drawWarm(it, warmDeps), { restart: true, label: '手机配图' });
+        p.then(() => dropPic(it), () => dropPic(it));
+        return p;
+    };
     api.generateGroupPicTag = (tag, opt) => enqueue(() => rawGroup(tag, opt), { restart: true, label: '合影' });
     api.generateReferenceImage = (opt) => enqueue(async () => {
         const phoneModel = window.smartPhone?.getCurrentModel?.() || '';   // 轮到它的这一刻手机里选的是哪个模型
@@ -842,16 +870,27 @@ window.smartImageGen = {
         try { anchors = await loadAnchors(); } catch { /* 没有世界书 */ }
         const out = {};
         for (const n of names) {
-            const who = findWoman(anchors, n);
             const c = window.smartPhone?.findContact?.(n);
+            const who = findWoman(anchors, n) || manOfContact(anchors, n, c?.anchor?.prompt || '');
             out[n] = phoneModel(who, /blonde|caucasian|european|american|latina|dark skin/i.test(c?.anchor?.prompt || ''));
         }
         return out;
     };
     /** 手机里换了画图模型（或者换了真人模型的分配）：正在画的那张立刻停下。 */
     api.modelSwitched = () => modelSwitched();
-    api.queueInfo = () => queueInfo();
+    // 排队信息（lib/stop-all.js）：{ running, waiting, direct, total, busy, stops, epoch }；direct = 聊天楼层上正在画的
+    api.queueInfo = () => drawInfo();
+    /** 排队有变化时回调 fn(info)，订上先回调一次；返回取消订阅的函数。也发 window 事件 'smartImageGen:queue'。 */
+    api.onQueueChange = (fn) => onDrawChange(fn);
+    /** 一键停止所有画图（手机里排着的、正在画的、聊天楼层上的），回 { stopped, … }；停完发 window 事件 'smartImageGen:stopped'。 */
+    api.stopAll = (opt) => stopAllDrawing(opt);
 }
+
+// ── 匿名论坛"去码"（lib/unmask.js）──
+// unmaskCheck(url)：读 PNG 里记着的工作流，看这张有没有黑条（不画图）→ { bar, clean?, same?, gone?, offline?, fail? }
+// unmaskRedraw(url)：老图照原来的工作流去掉黑条节点重画，排在手机配图那条队里 → { clean } | { fail } | { error }
+window.smartImageGen.unmaskCheck = (url) => unmaskCheck(url, { ensureComfy });
+window.smartImageGen.unmaskRedraw = (url) => unmaskRedraw(url, { enqueue, trackBridge, ensureComfy, ComfyUIBridge, templates: workflowTemplates });
 
 // ── 手机插件（smart-phone）里的配图：卡里有画图条目的人 ──
 
@@ -864,7 +903,8 @@ function phoneModel(who = null, looksWestern = false) {
     const s = sigSettings();
     const pm = window.smartPhone?.getCurrentModel?.();
     const ok = (id, fb) => (workflowTemplates[id] ? id : fb);
-    if (pm === REAL_AUTO) return who ? realModelFor(raceInfo(who.race).asian, who.age || 0) : realModelFor(!looksWestern);
+    // 男人不按岁数分（"亚裔长辈用欧美模型"那一项是给熟妇的脸定的）
+    if (pm === REAL_AUTO) return who && !who.guess ? realModelFor(raceInfo(who.race).asian, who.male ? 0 : (who.age || 0)) : realModelFor(!looksWestern);
     return ok(pm, ok(s.fallbackModel, 'nova_orange_xl'));
 }
 
@@ -935,13 +975,17 @@ async function netFaceBump(who, salt) {
 async function groupPicViaCard({ picTag, aiPrompt, subjects = [], contacts = [], hint = {} }) {
     let anchors = [];
     try { anchors = await loadAnchors(); } catch { return null; }
-    const women = [];
+    const women = [], named = [];
     for (const n of subjects) {
         const a = findWoman(anchors, n);
-        if (a && !a.male && !women.includes(a)) women.push(a);
+        if (a && !a.male && !women.includes(a)) { women.push(a); continue; }
+        // 同框的是卡里的男人（黄子豪、男网友）：记下来，画面里的男人就是他（原来他被跳过，两个人的合照里没有他、只剩她，12-19）
+        const c0 = a ? null : (contacts.find(x => x.name === n) || window.smartPhone?.findContact?.(n));
+        const m = a ? null : manOfContact(anchors, n, c0?.anchor?.prompt || '');
+        if (m && !named.some(x => x.name === m.name)) named.push(m);
     }
-    if (women.length < 2) return null;
-    const [who, also, also2 = null] = women;
+    if (women.length < 2 && !(women.length === 1 && named.length)) return null;
+    const [who, also = null, also2 = null] = women;
 
     const raw = String(aiPrompt || '').replace(/@@STAGE:[^@]*@@/gi, '').toLowerCase();
     const castAttr = ((picTag.match(/\scast\s*=\s*"([^"]*)"/i) || [])[1] || '').trim();
@@ -954,9 +998,9 @@ async function groupPicViaCard({ picTag, aiPrompt, subjects = [], contacts = [],
         const o = (last && w.outfits[last]) ? last : (names[0] || '');
         return o ? w.outfits[o] : '';
     };
-    const wear = wearOf(who), wear2 = wearOf(also), wear3 = also2 ? wearOf(also2) : '';
-    const menN = menCount(raw, castAttr);
-    const man = menN ? { name: 'user', base: '', male: true, user: true } : null;
+    const wear = wearOf(who), wear2 = also ? wearOf(also) : '', wear3 = also2 ? wearOf(also2) : '';
+    const menN = named.length ? Math.max(named.length, menCount(raw, castAttr)) : menCount(raw, castAttr);
+    const man = named.length === 1 && menN === 1 ? named[0] : menN ? { name: 'user', base: '', male: true, user: true } : null;
     const all = `${wear}, ${tags}`;
     const level = PHONE_EXPLICIT.test(all) ? 'explicit' : PHONE_SUGGESTIVE.test(all) ? 'suggestive' : 'sfw';
     const c = contacts.find(x => x.name === who.name) || window.smartPhone?.findContact?.(who.name);
@@ -970,7 +1014,7 @@ async function groupPicViaCard({ picTag, aiPrompt, subjects = [], contacts = [],
     const poseKey = ((picTag.match(/\spose\s*=\s*"([^"]*)"/i) || [])[1] || '').trim();
     let p = poseKey ? await poseGet(sigPoseUrl(), poseKey) : null;
     if (!p?.caption && isSentenceModel(model) && tags) {
-        const head = [also2 ? '3girls' : '2girls', menN >= 3 ? 'multiple boys' : menN === 2 ? '2boys' : menN === 1 ? '1boy' : ''].filter(Boolean).join(', ');
+        const head = [also2 ? '3girls' : also ? '2girls' : '1girl', menN >= 3 ? 'multiple boys' : menN === 2 ? '2boys' : menN === 1 ? '1boy' : ''].filter(Boolean).join(', ');
         p = await poseMatch(sigPoseUrl(), { tags: `${head}, ${tags}`, level, man: !!man });
     }
     if (p?.caption) {
@@ -993,7 +1037,7 @@ async function groupPicViaCard({ picTag, aiPrompt, subjects = [], contacts = [],
         model, positive: built.positive, negative: built.negative, width: built.width, height: built.height,
         steps: built.steps, cfg: built.cfg, sampler: built.sampler, scheduler: built.scheduler,
         seed: Number(globalThis.__sigDebug?.seed) || null, denoise: 1.0,
-        pathContext: { worldbookName: c?.bookName || currentBookName(), characterName: women.map(w => w.name).join('+').slice(0, 60), category: 'group_photo' },
+        pathContext: { worldbookName: c?.bookName || currentBookName(), characterName: [...women, ...named].map(w => w.name).join('+').slice(0, 60), category: 'group_photo' },
         lorasApplied: built.lorasApplied,
     });
     return imageUrl;
@@ -1004,10 +1048,11 @@ async function groupPicViaCard({ picTag, aiPrompt, subjects = [], contacts = [],
  * 她穿哪一套：pic 标签上的 outfit 属性 → 没写、tag 里也没写别的衣服，就接着穿上回记下的那一套 → 都没有就平时那一身衣服。
  * @returns {Promise<string|null>} 图的地址；卡里没有这个人返回 null（调用方走老路）
  */
-async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw }) {
+async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw, withMan = null }) {
     let who = null;
     try { who = findWoman(await loadAnchors(), contact.name); } catch { return null; }
-    if (!who) return null;
+    // 发图的是个男人（黄子豪、男网友）：男人那一套（manPicViaCard）
+    if (!who) return withMan ? null : manPicViaCard({ contact, aiPrompt, picTag, hint, forceSfw });
 
     const raw = String(aiPrompt || '').toLowerCase();
     const names = Object.keys(who.outfits);
@@ -1061,8 +1106,9 @@ async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw }) {
     const level = forceSfw ? 'sfw' : PHONE_EXPLICIT.test(all) ? 'explicit' : PHONE_SUGGESTIVE.test(all) ? 'suggestive' : 'sfw';
     // 男人有几个（多男一女：2boys、gangbang、spitroast 这类；pic 标签上的 cast="mmf" 也算）
     const castAttr = ((picTag.match(/\scast\s*=\s*"([^"]*)"/i) || [])[1] || '').trim();
-    const menN = forceSfw ? 0 : menCount(raw, castAttr);
-    const man = menN ? { name: 'user', base: '', male: true, user: true } : null;
+    // withMan：他（黄子豪、男网友）发来的跟她在一起的照片，画面里的男人是他，不是男主
+    const menN = withMan ? Math.max(1, forceSfw ? 1 : menCount(raw, castAttr)) : (forceSfw ? 0 : menCount(raw, castAttr));
+    const man = withMan && menN === 1 ? withMan : menN ? { name: 'user', base: '', male: true, user: true } : null;
     // 脸型五官跟着她现在这张形象的种子走（没抽过形象就只按名字）
     // 形象的图在电脑上被删了、还没重画的（refs 里那一条标着 lost）：种子和脸的配法还留着，照原来的脸画
     const hasLook = !!contact?.anchor?.referenceImage || !!contact?.anchor?.refs?.[contact?.anchor?.refKey]?.lost;
@@ -1108,7 +1154,7 @@ async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw }) {
     console.log(`[${EXT}] 手机配图 ${who.name}｜${MODEL_LABELS[model] || model}｜${level}｜衣着：${outfit || '（按 tag）'}${scene.pose ? `｜姿势：${scene.pose}` : ''}｜${tags}`);
     const bridge = trackBridge(new ComfyUIBridge({ baseUrl: await ensureComfy() }));
     const category = ({ sms: 'sms', group: 'group', moments: 'moments', forum: 'forum', xhs: 'xhs', darkforum: 'forum', album: 'sms' })[String(hint.source || '').replace(/_(user|command)$/, '')] || 'misc';
-    const { imageUrl } = await bridge.generate({
+    const { imageUrl, cleanUrl } = await bridge.generate({
         model, positive: built.positive, negative: built.negative, width: built.width, height: built.height,
         steps: built.steps, cfg: built.cfg, sampler: built.sampler, scheduler: built.scheduler,
         seed: Number(globalThis.__sigDebug?.seed) || null, denoise: 1.0,
@@ -1117,6 +1163,52 @@ async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw }) {
         // 匿名论坛：要黑条的画黑条；靠构图挡脸的（脸埋着、背对、头在画面外）万一画出了脸也补一条（safety）；
         // 用手、用鸡巴挡的，挡住了就不动，眼睛清清楚楚露出来了才补（leak）
         eyeBar: wantBar ? 'bar' : (hint?.source === 'darkforum' && !/\sface\s*=\s*"show"/i.test(picTag) && faceHiddenTags(tags) ? (handHidden(tags) ? 'leak' : 'safety') : ''),
+    });
+    // 打了黑条的：没黑条那一份的地址交给手机插件记着（匿名论坛"去码"，lib/unmask.js）
+    if (cleanUrl) await noteCleanCopy(imageUrl, cleanUrl);
+    return imageUrl;
+}
+
+/**
+ * 联系人是个男人（黄子豪、男网友、长相写了 1boy 的）发来的图。
+ *   · 画面里有女人、聊天里点了卡里哪个女人的名字：画她（照她的条目），画面里有男人的话那个男人是他；
+ *   · 别的：画他自己（lib/man-look.js）。
+ * 原来这种图走"没有画图条目的人"那条老路，拼出来一个字都没说他是男人，画成了女人（12-19）。
+ * @returns {Promise<string|null>} 不是男人返回 null（调用方走老路）
+ */
+async function manPicViaCard({ contact, aiPrompt, picTag, hint, forceSfw }) {
+    let anchors = [];
+    try { anchors = await loadAnchors(); } catch { return null; }
+    const man = manOfContact(anchors, contact.name, contact.anchor?.prompt || '');
+    if (!man) return null;
+    const raw = cleanTags(dropEyeBarTags(String(aiPrompt || '').toLowerCase()));
+    if (tagsHaveWoman(raw)) {
+        const said = `${hint?.context || ''}\n${forceSfw ? '' : latestPhoneUserText()}`;
+        const her = findMentioned(anchors.filter(a => !a.male), said)[0]?.anchor;
+        if (her) {
+            const herContact = window.smartPhone?.findContact?.(her.name) || { name: her.name, anchor: {}, bookName: contact.bookName };
+            const url = await phonePicViaCard({ contact: herContact, aiPrompt, picTag, hint, forceSfw, withMan: tagsHaveMan(raw) ? man : null });
+            if (url) return url;
+        }
+    }
+    let tags = raw;
+    if (forceSfw) tags = tags.split(', ').filter(t => !PHONE_EXPLICIT.test(t) && !PHONE_SUGGESTIVE.test(t)).join(', ');
+    const nude = !forceSfw && /(?<![a-z])(completely nude|nude|naked)(?![a-z])/.test(tags);
+    const level = forceSfw ? 'sfw' : PHONE_EXPLICIT.test(tags) ? 'explicit' : PHONE_SUGGESTIVE.test(tags) ? 'suggestive' : 'sfw';
+    const hasLook = !!contact?.anchor?.referenceImage || !!contact?.anchor?.refs?.[contact?.anchor?.refKey]?.lost;
+    const faceSalt = hasLook ? (contact.anchor.face ?? contact.anchor.seed ?? 0) : 0;
+    const scene = { who: man, also: null, man: null, level, wear: nude ? 'completely nude' : manWear(man), scene: tags || DIRECT_SCENE, caption: '', faceSalt };
+    const model = phoneModel(man, /blonde|caucasian|european|american|latina|dark skin/i.test(contact.anchor?.prompt || ''));
+    const built = composeScene(scene, model);
+    console.log(`[${EXT}] 手机配图（男）${man.name}｜${MODEL_LABELS[model] || model}｜${level}｜${tags}`);
+    const bridge = trackBridge(new ComfyUIBridge({ baseUrl: await ensureComfy() }));
+    const category = ({ sms: 'sms', group: 'group', moments: 'moments', forum: 'forum', xhs: 'xhs', darkforum: 'forum', album: 'sms' })[String(hint?.source || '').replace(/_(user|command)$/, '')] || 'misc';
+    const { imageUrl } = await bridge.generate({
+        model, positive: built.positive, negative: built.negative, width: built.width, height: built.height,
+        steps: built.steps, cfg: built.cfg, sampler: built.sampler, scheduler: built.scheduler,
+        seed: Number(globalThis.__sigDebug?.seed) || null, denoise: 1.0,
+        pathContext: { worldbookName: contact.bookName || (man.extra ? 'net_friends' : currentBookName()), characterName: man.name, category },
+        lorasApplied: built.lorasApplied,
     });
     return imageUrl;
 }
@@ -1419,6 +1511,7 @@ function injectSettingsPanel() {
     $('#sig_dc_set').on('click', () => setWearing($('#sig_dc_who').val(), $('#sig_dc_outfit').val()));
     $('#sig_clean_go').on('click', () => cleanupGenerated());
     $('#sig_clean_all').on('click', () => cleanupGenerated({ refs: true }));
+    mountStopRow(document.querySelector('#sig_settings .inline-drawer-content'));   // 停止所有画图（lib/stop-all.js）
     refreshCardInfo();
 }
 
@@ -1528,6 +1621,7 @@ async function drawMessage(mesId, hint = '') {
         await attachImageToMessage(mesId, url, title, { who: scene.who.name, model, level: scene.level, outfit: scene.outfit || '', pose: scene.pose || '', wear: scene.wear, scene: scene.scene, wearing });
         toastr.success(`画好了：${built.label}${[scene.outfit ? `${scene.outfit}那一身衣服` : '', scene.poseName || ''].filter(Boolean).map(x => `（${x}）`).join('')}`, '画图');
     } catch (err) {
+        if (err?.stopped) return void toastr.info('停了，这一楼没画', '画图', { timeOut: 3000 });   // 点了"停止所有画图"
         console.error(`[${EXT}] 画图失败`, err);
         const m = String(err?.message || err);
         toastr.error(/Failed to fetch|NetworkError|abort/i.test(m) ? '连不上 ComfyUI。到扩展设置的"画图"里点"测试连接"或"自动找"。' : `画图失败：${m.slice(0, 200)}`);
@@ -1599,6 +1693,19 @@ function findWoman(anchors, name) {
     return women.find(a => a.name === n) || women.find(a => a.alias.includes(n)) || women.find(a => a.name.includes(n) || n.includes(a.name)) || null;
 }
 
+/** 画图条目里的男人（卡里写了"性别: 男"的、男网友）。名字要对得上（不按包含关系猜，免得把她认成他）。 */
+function findMan(anchors, name) {
+    const n = String(name || '').trim();
+    if (!n) return null;
+    const men = anchors.filter(a => a.male);
+    return men.find(a => a.name === n) || men.find(a => a.alias.includes(n)) || null;
+}
+/** 联系人是个男人：有画图条目的照条目；没有的，长相写了 1boy 也算（别的卡里没写画图条目的男角色）。 */
+function manOfContact(anchors, name, look = '') {
+    // guess = 没有画图条目、不知道族裔：真人照片照"看着像不像欧美人"分模型，跟原来一样
+    return findMan(anchors, name) || (isManLook(look) ? manPerson(name, look, { guess: true }) : null);
+}
+
 function pickOutfit(who, outfit) {
     const o = String(outfit || '').trim();
     const names = Object.keys(who.outfits);
@@ -1656,6 +1763,7 @@ async function drawCharacter(name, outfit = '', hint = '', poseKey = '') {
         toastr.success(`画好了：${who.name}（${picked.name}）${last >= 0 ? '，贴在最后一楼' : ''}`, '画图');
         return url;
     } catch (err) {
+        if (err?.stopped) return null;   // 点了"停止所有画图"
         console.error(`[${EXT}] 直接画人物失败`, err);
         const m = String(err?.message || err);
         toastr.error(/Failed to fetch|NetworkError|abort/i.test(m) ? '连不上 ComfyUI。到扩展设置的"画图"里点"测试连接"或"自动找"。' : `画图失败：${m.slice(0, 200)}`);
