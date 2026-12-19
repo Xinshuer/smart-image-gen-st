@@ -54,7 +54,7 @@ const defaults = {
     // v0.15.0 画风分流：动漫 = 所有人都走 animeModel；真人 = 亚裔走 realAsianModel，其他族裔走 realWestModel
     style: 'anime',         // anime | real
     animeModel: '',
-    realAsianModel: 'jade_moss',      // 0.16 起默认用读句子的两个 MOSS 模型；老的 asian_realism / lustify_v8 还能选
+    realAsianModel: 'asianjugg_moss',      // 0.16 起默认用读句子的两个 MOSS 模型；老的 asian_realism / lustify_v8 还能选
     realWestModel: 'gonzalomo_moss',
     realRoute: 'auto',      // 真人画风下谁用哪个模型：auto 按人物族裔分 / asian 全用亚裔模型 / west 全用欧美模型
     realAsianElderWest: false, // 真人画风下，33 岁以上的亚裔人物改用欧美模型（亚裔模型画不出熟妇脸）
@@ -1232,7 +1232,8 @@ const MODEL_LABELS = {
     atomico_anima: 'Atomico v7（美漫，线条干净）',
     asian_realism: 'Asian Coser v3（老模型，棚拍感）',
     lustify_v8: 'Lustify v8（老模型）',
-    jade_moss: 'Jade Moss v1.2（推荐）',
+    asianjugg_moss: 'Asians JuggerNauts（推荐，最快，脸好看）',
+    jade_moss: 'Jade Moss v1.2（素人脸）',
     gonzalomo_moss: 'GonzaLomo MOSS v12（推荐）',
     moody_moss: 'Moody Moss Mix v7.2（出图最快）',
     paxsinica_moss: 'Moss-PaxSinica V3（东西方的脸都画）',
@@ -1248,7 +1249,7 @@ function sigSettings() {
 const ANIME_MODELS = ['nova_orange_xl', 'nova_asian_il', 'unholy_desire', 'wai_anihentai', 'zenitt_anima', 'atomico_anima', 'clmd_anime_moss'];
 // 三份列表各管各的：动漫、真人·亚裔、真人·欧美（和其他族裔）
 // PaxSinica 两份都放：作者说它东西方审美都有，实测亚裔、欧美的脸都画得对
-const REAL_ASIAN_ORDER = ['jade_moss', 'moody_moss', 'paxsinica_moss', 'asian_realism'];
+const REAL_ASIAN_ORDER = ['asianjugg_moss', 'jade_moss', 'moody_moss', 'paxsinica_moss', 'asian_realism'];
 const REAL_WEST_ORDER = ['gonzalomo_moss', 'realblend_moss', 'paxsinica_moss', 'lust_klein', 'lustify_v8'];
 const REAL_ROUTES = ['auto', 'asian', 'west'];
 
@@ -1395,6 +1396,12 @@ function injectSettingsPanel() {
         if (s.realAsianModel === 'asian_realism') s.realAsianModel = 'jade_moss';
         if (s.realWestModel === 'lustify_v8') s.realWestModel = 'gonzalomo_moss';
         s.realDefaultsV16 = true;
+        saveSettingsDebounced();
+    }
+    // 0.25 起亚裔默认换成 Asians JuggerNauts（12-19 用户对照后定的）。存下来的还是原来的默认 Jade 的，换过来；只换这一次
+    if (!s.realDefaultsV25) {
+        if (s.realAsianModel === 'jade_moss' && workflowTemplates.asianjugg_moss) s.realAsianModel = 'asianjugg_moss';
+        s.realDefaultsV25 = true;
         saveSettingsDebounced();
     }
     if (!workflowTemplates[s.realAsianModel]) s.realAsianModel = 'jade_moss';
