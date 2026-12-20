@@ -21,7 +21,7 @@ import * as stUtils from '../../../utils.js';
 import { classifyMessage, isNSFW } from './lib/nsfw-classifier.js';
 import { buildPrompt, buildReferencePrompt, buildReferencePromptFull, buildGroupPrompt, extractCoreAppearance, detectStrangerKind, extractStrangerCore } from './lib/prompt-builder.js';
 import { resolveContact, getAnchorBundle } from './lib/character-anchor.js';
-import { ComfyUIBridge } from './lib/comfyui-bridge.js';
+import { ComfyUIBridge, warmableModel } from './lib/comfyui-bridge.js';
 import { isDMD2Model } from './lib/lora-matcher.js';
 import { matchPosePreset } from './lib/pose-presets.js';
 import { workflowTemplates } from './lib/workflows.js';
@@ -34,7 +34,7 @@ import { faceSig, clearBump, FACE_CLASH, refPortrait } from './lib/face-variety.
 import { isManLook, manPerson, manWear, manRefPortrait, tagsHaveWoman, tagsHaveMan } from './lib/man-look.js';
 import { buildWearing, recordWear, latestWear, pruneWear } from './lib/wear-state.js';
 import { enqueue, trackBridge, modelSwitched, queueInfo } from './lib/gen-queue.js';
-import { notePic, dropPic, drawWarm } from './lib/cond-warm.js';
+import { notePic, dropPic, drawWarm, warmList } from './lib/cond-warm.js';
 import { noteCleanCopy, unmaskCheck, unmaskRedraw } from './lib/unmask.js';
 import { drawInfo, onDrawChange, stopAllDrawing, mountStopRow } from './lib/stop-all.js';
 import { poseToolUrl, poseList, poseGet, poseMenuText, poseMatch, picGuide, isForumOnlyPose } from './lib/pose-tool.js';
@@ -859,6 +859,18 @@ window.smartImageGen = {
         return p;
     };
     api.generateGroupPicTag = (tag, opt) => enqueue(() => rawGroup(tag, opt), { restart: true, label: '合影' });
+    // 12-20 手机插件暗格帖子写好就排队画、一次只交一张（smart-phone lib/dark-draw.js）：这一帖的几张先试拼、一次编完留着，不画。
+    // list = [{ tag, opt }]，opt 跟之后真画时传给 generateFromPicTag 的一样。排在画图那条队里（试拼时不能有别的图在拼）。
+    // 文字编码器在模型文件里的模型（SDXL 那些）、电脑上没装节点的：bridge.warm 什么都不做。回 { planned, texts, warmed }
+    api.warmPicTags = (list = []) => enqueue(() => warmList((list || []).map(x => ({ raw: rawPic, tag: x.tag, opt: x.opt })), warmDeps), { restart: false, label: '先编提示词' });
+    /** 画这几个人的模型里有没有值得先编的（文字编码器单独一个文件、电脑上装了节点）。手机插件拿它定要不要等一批帖子写完再一起编。 */
+    api.canWarmFor = async (names = []) => {
+        const models = [...new Set(Object.values(await api.modelsForContacts(names || [])).filter(Boolean))];
+        if (!models.length) return true;
+        const base = await ensureComfy();
+        for (const m of models) if (await warmableModel(base, m)) return true;
+        return false;
+    };
     api.generateReferenceImage = (opt) => enqueue(async () => {
         const phoneModel = window.smartPhone?.getCurrentModel?.() || '';   // 轮到它的这一刻手机里选的是哪个模型
         const out = await rawRef(opt);
@@ -875,6 +887,15 @@ window.smartImageGen = {
             out[n] = phoneModel(who, /blonde|caucasian|european|american|latina|dark skin/i.test(c?.anchor?.prompt || ''));
         }
         return out;
+    };
+    // v27-R 网友、暗格楼主的族裔（smart-phone 的 lib/net-race.js）：分哪一边用这里的 raceInfo，卡里人物的族裔分布从画图条目读
+    /** 族裔 → { asian, phrase }（亚裔模型那边还是欧美模型那边）。 */
+    api.raceInfo = (race) => raceInfo(race);
+    /** 卡里每个有画图条目的人：[{ name, alias, race, male }]（不含网友）。 */
+    api.cardRaces = async () => {
+        let anchors = [];
+        try { anchors = await loadAnchors(); } catch { /* 没有世界书 */ }
+        return anchors.filter(a => !a.extra).map(a => ({ name: a.name, alias: a.alias || [], race: a.race || '', male: !!a.male }));
     };
     /** 手机里换了画图模型（或者换了真人模型的分配）：正在画的那张立刻停下。 */
     api.modelSwitched = () => modelSwitched();
@@ -982,7 +1003,7 @@ async function groupPicViaCard({ picTag, aiPrompt, subjects = [], contacts = [],
         // 同框的是卡里的男人（黄子豪、男网友）：记下来，画面里的男人就是他（原来他被跳过，两个人的合照里没有他、只剩她，12-19）
         const c0 = a ? null : (contacts.find(x => x.name === n) || window.smartPhone?.findContact?.(n));
         const m = a ? null : manOfContact(anchors, n, c0?.anchor?.prompt || '');
-        if (m && !named.some(x => x.name === m.name)) named.push(m);
+        if (m && !named.some(x => x.name === m.name)) named.push({ ...m, faceSalt: manSaltOf(c0) });   // v27-R 同框时也写他那套脸
     }
     if (women.length < 2 && !(women.length === 1 && named.length)) return null;
     const [who, also = null, also2 = null] = women;
@@ -1187,7 +1208,7 @@ async function manPicViaCard({ contact, aiPrompt, picTag, hint, forceSfw }) {
         const her = findMentioned(anchors.filter(a => !a.male), said)[0]?.anchor;
         if (her) {
             const herContact = window.smartPhone?.findContact?.(her.name) || { name: her.name, anchor: {}, bookName: contact.bookName };
-            const url = await phonePicViaCard({ contact: herContact, aiPrompt, picTag, hint, forceSfw, withMan: tagsHaveMan(raw) ? man : null });
+            const url = await phonePicViaCard({ contact: herContact, aiPrompt, picTag, hint, forceSfw, withMan: tagsHaveMan(raw) ? { ...man, faceSalt: manSaltOf(contact) } : null });
             if (url) return url;
         }
     }
@@ -1714,7 +1735,14 @@ function findMan(anchors, name) {
 /** 联系人是个男人：有画图条目的照条目；没有的，长相写了 1boy 也算（别的卡里没写画图条目的男角色）。 */
 function manOfContact(anchors, name, look = '') {
     // guess = 没有画图条目、不知道族裔：真人照片照"看着像不像欧美人"分模型，跟原来一样
-    return findMan(anchors, name) || (isManLook(look) ? manPerson(name, look, { guess: true }) : null);
+    // v27-R 网友联系人记了族裔（netData.race）的照族裔分，不再猜
+    const race = String(window.smartPhone?.findContact?.(name)?.netData?.race || '');
+    return findMan(anchors, name) || (isManLook(look) ? manPerson(name, look, race ? { race } : { guess: true }) : null);
+}
+/** v27-R 他的脸那一套的种子：照他联系人上这个模型下定下来的形象（没抽过就只按名字，跟他单人照一样）。 */
+function manSaltOf(contact) {
+    const a = contact?.anchor;
+    return (a?.referenceImage || a?.refs?.[a?.refKey]?.lost) ? (a.face ?? a.seed ?? 0) : 0;
 }
 
 function pickOutfit(who, outfit) {
