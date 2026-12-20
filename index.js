@@ -21,7 +21,8 @@ import * as stUtils from '../../../utils.js';
 import { classifyMessage, isNSFW } from './lib/nsfw-classifier.js';
 import { buildPrompt, buildReferencePrompt, buildReferencePromptFull, buildGroupPrompt, extractCoreAppearance, detectStrangerKind, extractStrangerCore } from './lib/prompt-builder.js';
 import { resolveContact, getAnchorBundle } from './lib/character-anchor.js';
-import { ComfyUIBridge, warmableModel } from './lib/comfyui-bridge.js';
+import { ComfyUIBridge, warmableModel, recoverSubmitted } from './lib/comfyui-bridge.js';
+import { picKey, has as submittedHas } from './lib/submitted.js';
 import { isDMD2Model } from './lib/lora-matcher.js';
 import { matchPosePreset } from './lib/pose-presets.js';
 import { workflowTemplates } from './lib/workflows.js';
@@ -32,6 +33,7 @@ import { isSentenceModel, composePlainSentence, faceHiddenTags, wantsEyeBar, dro
 import { recolorPinkInTags, wardrobeFor, PALETTE } from './lib/wardrobe.js';
 import { faceSig, clearBump, FACE_CLASH, refPortrait } from './lib/face-variety.js';
 import { isManLook, manPerson, manWear, manRefPortrait, tagsHaveWoman, tagsHaveMan } from './lib/man-look.js';
+import { isCrossMan as crossManOf, dropFaceToFace, crossPoseKey } from './lib/cross-man.js';
 import { buildWearing, recordWear, latestWear, pruneWear } from './lib/wear-state.js';
 import { enqueue, trackBridge, modelSwitched, queueInfo } from './lib/gen-queue.js';
 import { notePic, dropPic, drawWarm, warmList } from './lib/cond-warm.js';
@@ -852,17 +854,45 @@ window.smartImageGen = {
         snapshot: () => JSON.stringify(getContext().chatMetadata?.sig_wear_phone || null),
         restore: (snap) => { const meta = getContext().chatMetadata; if (meta && snap !== undefined) { const v = JSON.parse(snap); if (v) meta.sig_wear_phone = v; else delete meta.sig_wear_phone; } },
     };
+    // 画到一半刷新了页面（12-20 手机实测）：ComfyUI 那边那张其实画完了，重开以后轮到同一个标签，先按记着的任务号去取，取到了就不重画
+    // （lib/submitted.js；只在头一轮试，换模型重画的那几轮不取，免得拿回旧模型画的；点了"重画"的不取）
+    const recoverPic = async (key) => {
+        if (!submittedHas(key)) return null;
+        try {
+            const bridge = trackBridge(new ComfyUIBridge({ baseUrl: await ensureComfy() }));
+            const got = await recoverSubmitted(bridge, key);
+            if (!got) return null;
+            if (got.cleanUrl) await noteCleanCopy(got.imageUrl, got.cleanUrl);
+            console.log(`[${EXT}] 刷新前交给 ComfyUI 的那张已经画好了（任务 ${got.promptId}），直接拿来，不重画`);
+            return got.imageUrl;
+        } catch (e) {
+            if (e?.stopped) throw e;
+            return null;
+        }
+    };
     api.generateFromPicTag = (tag, opt) => {
         const it = notePic(rawPic, tag, opt);
-        const p = enqueue(() => drawWarm(it, warmDeps), { restart: true, label: '手机配图' });
+        const key = picKey(tag);
+        let first = !opt?.hint?.reroll;
+        const p = enqueue(async () => {
+            if (first) { first = false; const got = await recoverPic(key); if (got) return got; }
+            return drawWarm(it, warmDeps);
+        }, { restart: true, label: '手机配图', key });
         p.then(() => dropPic(it), () => dropPic(it));
         return p;
     };
-    api.generateGroupPicTag = (tag, opt) => enqueue(() => rawGroup(tag, opt), { restart: true, label: '合影' });
+    api.generateGroupPicTag = (tag, opt) => {
+        const key = picKey(tag);
+        let first = !opt?.hint?.reroll;
+        return enqueue(async () => {
+            if (first) { first = false; const got = await recoverPic(key); if (got) return got; }
+            return rawGroup(tag, opt);
+        }, { restart: true, label: '合影', key });
+    };
     // 12-20 手机插件暗格帖子写好就排队画、一次只交一张（smart-phone lib/dark-draw.js）：这一帖的几张先试拼、一次编完留着，不画。
     // list = [{ tag, opt }]，opt 跟之后真画时传给 generateFromPicTag 的一样。排在画图那条队里（试拼时不能有别的图在拼）。
     // 文字编码器在模型文件里的模型（SDXL 那些）、电脑上没装节点的：bridge.warm 什么都不做。回 { planned, texts, warmed }
-    api.warmPicTags = (list = []) => enqueue(() => warmList((list || []).map(x => ({ raw: rawPic, tag: x.tag, opt: x.opt })), warmDeps), { restart: false, label: '先编提示词' });
+    api.warmPicTags = (list = []) => enqueue(() => warmList((list || []).map(x => ({ raw: rawPic, tag: x.tag, opt: x.opt })), warmDeps), { restart: false, label: '先编提示词', pic: false });
     /** 画这几个人的模型里有没有值得先编的（文字编码器单独一个文件、电脑上装了节点）。手机插件拿它定要不要等一批帖子写完再一起编。 */
     api.canWarmFor = async (names = []) => {
         const models = [...new Set(Object.values(await api.modelsForContacts(names || [])).filter(Boolean))];
@@ -1010,7 +1040,7 @@ async function groupPicViaCard({ picTag, aiPrompt, subjects = [], contacts = [],
 
     const raw = String(aiPrompt || '').replace(/@@STAGE:[^@]*@@/gi, '').toLowerCase();
     const castAttr = ((picTag.match(/\scast\s*=\s*"([^"]*)"/i) || [])[1] || '').trim();
-    const tags = cleanTags(dropEyeBarTags(raw));
+    let tags = cleanTags(dropEyeBarTags(raw));
     const nude = /(?<![a-z])(completely nude|nude|naked)(?![a-z])/.test(tags);
     const wearOf = (w) => {
         if (nude) return 'completely nude';
@@ -1031,6 +1061,9 @@ async function groupPicViaCard({ picTag, aiPrompt, subjects = [], contacts = [],
 
     const model = phoneModel(who);
     await ensureComfy();
+    // 第 8 条：他跟这张图的模型不是一边 → 只用不露他脸的画法（脸对脸的 tag 拿掉、会露脸的姿势换掉）
+    const cross = isCrossMan(man, model);
+    if (cross) { scene.manCross = true; tags = dropFaceToFace(tags); scene.scene = tags || 'group photo, looking at viewer'; }
     const order = ['sfw', 'suggestive', 'explicit'];
     const poseKey = ((picTag.match(/\spose\s*=\s*"([^"]*)"/i) || [])[1] || '').trim();
     let p = poseKey ? await poseGet(sigPoseUrl(), poseKey) : null;
@@ -1038,6 +1071,7 @@ async function groupPicViaCard({ picTag, aiPrompt, subjects = [], contacts = [],
         const head = [also2 ? '3girls' : also ? '2girls' : '1girl', menN >= 3 ? 'multiple boys' : menN === 2 ? '2boys' : menN === 1 ? '1boy' : ''].filter(Boolean).join(', ');
         p = await poseMatch(sigPoseUrl(), { tags: `${head}, ${tags}`, level, man: !!man });
     }
+    if (cross) p = await crossPose(p, picTag);
     if (p?.caption) {
         scene.pose = p.key || poseKey;
         scene.frame = p.frame || '';
@@ -1139,11 +1173,15 @@ async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw, with
 
     const model = phoneModel(who);
     await ensureComfy();
+    // 第 8 条：他（男网友、楼主）跟这张图的模型不是一边 → 只用不露他脸的画法（脸对脸的 tag 拿掉、会露脸的姿势换掉）
+    const cross = isCrossMan(man, model);
+    if (cross) { scene.manCross = true; tags = dropFaceToFace(tags); scene.scene = tags || DIRECT_SCENE; }
     // pic 标签上点了姿势（匿名论坛的套图、相册里的照片）：直接按编号取，重画也还是这个姿势
     const poseKey = ((picTag.match(/\spose\s*=\s*"([^"]*)"/i) || [])[1] || '').trim();
-    const fixedPose = poseKey ? await poseGet(sigPoseUrl(), poseKey) : null;
+    const fixedPose0 = poseKey ? await poseGet(sigPoseUrl(), poseKey) : null;
+    const fixedPose = cross ? await crossPose(fixedPose0, picTag) : fixedPose0;
     if (fixedPose?.caption) {
-        scene.pose = fixedPose.key || poseKey;
+        scene.pose = fixedPose.key || (fixedPose === fixedPose0 ? poseKey : '');
         scene.frame = fixedPose.frame || '';
         scene.canvas = fixedPose.canvas || '';
         scene.poseTags = fixedPose.tags || '';
@@ -1160,7 +1198,8 @@ async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw, with
     }
     // 读句子的模型：按这串 tag 去电脑上的姿势库配一段姿势的句子，剩下的 tag 跟在后面
     if (isSentenceModel(model) && tags && !scene.caption) {
-        const p = await poseMatch(sigPoseUrl(), { tags: menN >= 2 ? `${menN === 2 ? '2boys' : 'multiple boys'}, ${tags}` : tags, level, man: !!man });
+        const p0 = await poseMatch(sigPoseUrl(), { tags: menN >= 2 ? `${menN === 2 ? '2boys' : 'multiple boys'}, ${tags}` : tags, level, man: !!man });
+        const p = cross ? await crossPose(p0, picTag) : p0;
         if (p?.caption) {
             const used = new Set(String(p.tags || '').split(',').map(t => t.trim()));
             const rest = tags.split(', ').filter(t => !used.has(t));
@@ -1277,6 +1316,18 @@ const REAL_ASIAN_ORDER = ['asianjugg_moss', 'jade_moss', 'moody_moss', 'paxsinic
 // GonzaLomo 12-19 深夜拿掉了（人物错乱太多），欧美默认暂时是 Absolute Realism
 const REAL_WEST_ORDER = ['lox_realism_xl', 'dirty_moss', 'yogi_moss', 'retina_moss', 'realblend_moss', 'paxsinica_moss', 'lust_klein', 'lustify_v8'];
 const REAL_ROUTES = ['auto', 'asian', 'west'];
+
+// ── 第 8 条（12-20 晚，用户定的）：男人跟她不是同一类模型时，同框的图只用不露他脸的画法（lib/cross-man.js 开头有说明）──
+const CROSS_LISTS = { asian: REAL_ASIAN_ORDER, west: REAL_WEST_ORDER };
+function isCrossMan(man, model) { return crossManOf(man, model, CROSS_LISTS); }
+/** 不露他脸的姿势：这个姿势本来就不露（只露身子、第一人称）原样返回；会露的换一个（同一个标签总换成同一个）。 */
+async function crossPose(p, picTag) {
+    const alt = crossPoseKey(p, picTag);
+    if (!alt) return p;
+    const q = await poseGet(sigPoseUrl(), alt).catch(() => null);
+    if (q?.caption) { console.log(`[${EXT}] 他跟这张图的模型不是一边：姿势 ${p.key} 换成不露他脸的 ${alt}`); return { ...q, key: q.key || alt }; }
+    return p;      // 换不成：照原姿势画，manCross 让提示词按"只露身子"写
+}
 
 /** 真人画风下这个人用亚裔模型还是欧美模型。asian = 这个人是不是亚裔（没有画图条目的陌生人是"看着像不像"）。 */
 function realModelFor(asian, age = 0) {
