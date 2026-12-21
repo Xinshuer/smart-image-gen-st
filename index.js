@@ -400,7 +400,11 @@ window.smartImageGen = {
             }
         }
 
-        const contact = resolveContact(picTag, contacts, hint);
+        // 聊天里新认识的人（手机插件记了她的陌生人锚、通讯录里没有同名的）：就画她，不按名字去通讯录里模糊找
+        // （原来"许嘉"会被认成通讯录里的"许嘉宜"，帖子里提到引荐人的名字也会被认成引荐人；v28-U5）
+        const _newFace = !!hint.from && !contacts.some(c => c.name === hint.from)
+            && !!window.smartPhone?.getStrangerAnchor?.(getContext().chatId || 'default', hint.from);
+        const contact = _newFace ? null : resolveContact(picTag, contacts, hint);
 
         // v0.10.0 陌生人路径 — contact==null 且 hint.from 有效时触发
         // 首次出现 → detectStrangerKind + extractStrangerCore + 缓存
@@ -436,7 +440,8 @@ window.smartImageGen = {
             if (viaCard) return viaCard;
         }
 
-        const model = phoneModel(null, /blonde|caucasian|european|american|latina|dark skin|dark-skinned|black skin/i.test(`${aiPrompt}, ${anchor.prompt || ''}`));
+        // 聊天里新认识的人（陌生人锚）：长相记在 strangerCore 里，也拿来看像不像欧美人（不然照片 tag 没写发色时她被分到亚裔模型，加进通讯录以后抽的形象又是欧美模型，两边不是一个人；v28-U5）
+        const model = phoneModel(null, /blonde|caucasian|european|american|latina|dark skin|dark-skinned|black skin/i.test(`${aiPrompt}, ${anchor.prompt || strangerCore || ''}`));
         const baseUrl = await ensureComfy();
         const bridge = trackBridge(new ComfyUIBridge({ baseUrl }));
 
@@ -466,6 +471,8 @@ window.smartImageGen = {
         // v0.10.0 陌生人 core 走 characterAnchor 路径（已有加权处理，不双重加权）
         // 无 contact 但有 strangerCore 时用 stranger.core 替代 anchor.prompt
         const effectiveAnchor = anchor.prompt || strangerCore;
+        // 聊天里新认识的人、他没要露骨的：跟读句子的模型那边一样写明穿着衣服（v28-U5：动漫 SDXL 模型上"介绍个保姆"的照片常常是光着的）
+        if (!contact && strangerCore && intent.level === 'sfw' && !_noPeople && !PHONE_EXPLICIT.test(aiPrompt.toLowerCase())) intent.tags.push('(fully clothed:1.2)');
 
         // v0.12.0 姿势预设检测 — 跳过 no-humans（物品/宠物）与自动刷新 SFW feed
         const _noHumans = intent.tags.some(t => /no humans|no people|object focus|animal focus/.test(t));
@@ -547,8 +554,10 @@ window.smartImageGen = {
         const memberCoreList = subjects
             .map((name) => {
                 // 优先从 contacts 找
+                // 新认识的人（有陌生人锚、通讯录里没有同名的）不去模糊找，免得认成名字相近的人（v28-U5）
                 const c = contacts.find(x => x.name === name)
-                    || contacts.find(x => x.name && (x.name.includes(name) || name.includes(x.name)));
+                    || (window.smartPhone?.getStrangerAnchor?.(getContext().chatId || 'default', name) ? null
+                        : contacts.find(x => x.name && (x.name.includes(name) || name.includes(x.name))));
                 if (c) {
                     const sd = c.anchor?.sdPrompt || c.anchor?.prompt || '';
                     const core = extractCoreAppearance(sd);
@@ -1028,7 +1037,9 @@ async function groupPicViaCard({ picTag, aiPrompt, subjects = [], contacts = [],
     try { anchors = await loadAnchors(); } catch { return null; }
     const women = [], named = [];
     for (const n of subjects) {
-        const a = findWoman(anchors, n);
+        // 聊天里新认识的人（有陌生人锚）只认同名的，不按包含关系认成卡里名字相近的人（v28-U5）
+        const fresh = !!window.smartPhone?.getStrangerAnchor?.(getContext().chatId || 'default', n);
+        const a = fresh ? (anchors.find(x => !x.male && x.name === n) || null) : findWoman(anchors, n);
         if (a && !a.male && !women.includes(a)) { women.push(a); continue; }
         // 同框的是卡里的男人（黄子豪、男网友）：记下来，画面里的男人就是他（原来他被跳过，两个人的合照里没有他、只剩她，12-19）
         const c0 = a ? null : (contacts.find(x => x.name === n) || window.smartPhone?.findContact?.(n));
