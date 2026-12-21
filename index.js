@@ -640,12 +640,14 @@ window.smartImageGen = {
     },
 
     /** Called by smart-phone settings to make a per-character reference image */
-    async generateReferenceImage({ characterName, anchorPrompt, anchorSdPrompt = '', existingSeed = null, faceSalt = null }) {
+    async generateReferenceImage({ characterName, anchorPrompt, anchorSdPrompt = '', existingSeed = null, faceSalt = null, self = false }) {
         // 卡里有她的画图条目时，人设图也按条目画（长相、年龄、族裔、平时那一身衣服），真人模型按族裔分
         // 男人（卡里写了"性别: 男"的、男网友、长相写了 1boy 的）也走这条路，composeScene 里男人单走一套（lib/man-look.js）。
         // 原来这里只认女人，男人掉到下面"没有画图条目"的老路上，拼出来一个字都没说他是男人，画成了女人（12-19）
         let cardWho = null;
-        try { const all = await loadAnchors(); cardWho = findWoman(all, characterName) || manOfContact(all, characterName, anchorSdPrompt || anchorPrompt); } catch { /* 没有世界书 */ }
+        // v28-U8 self：抽的是男主自己的形象（手机插件"我的形象"）：照他记下的长相、族裔、衣服画，不按名字去卡里找
+        if (self) { const u = userMan(); if (String(u.base || '').trim()) cardWho = { ...u, base: anchorPrompt || u.base }; }
+        else try { const all = await loadAnchors(); cardWho = findWoman(all, characterName) || manOfContact(all, characterName, anchorSdPrompt || anchorPrompt); } catch { /* 没有世界书 */ }
         const model = phoneModel(cardWho, /blonde|caucasian|european|american|latina|dark skin/i.test(anchorPrompt || ''));
         const baseUrl = await ensureComfy();
         const bridge = trackBridge(new ComfyUIBridge({ baseUrl }));
@@ -921,6 +923,7 @@ window.smartImageGen = {
         try { anchors = await loadAnchors(); } catch { /* 没有世界书 */ }
         const out = {};
         for (const n of names) {
+            if (n === '__self__') { out[n] = phoneModel(userMan(), false); continue; }   // v28-U8 男主自己
             const c = window.smartPhone?.findContact?.(n);
             const who = findWoman(anchors, n) || manOfContact(anchors, n, c?.anchor?.prompt || '');
             out[n] = phoneModel(who, /blonde|caucasian|european|american|latina|dark skin/i.test(c?.anchor?.prompt || ''));
@@ -1062,7 +1065,7 @@ async function groupPicViaCard({ picTag, aiPrompt, subjects = [], contacts = [],
     };
     const wear = wearOf(who), wear2 = also ? wearOf(also) : '', wear3 = also2 ? wearOf(also2) : '';
     const menN = named.length ? Math.max(named.length, menCount(raw, castAttr)) : menCount(raw, castAttr);
-    const man = named.length === 1 && menN === 1 ? named[0] : menN ? { name: 'user', base: '', male: true, user: true } : null;
+    const man = named.length === 1 && menN === 1 ? named[0] : menN ? userMan() : null;
     const all = `${wear}, ${tags}`;
     const level = PHONE_EXPLICIT.test(all) ? 'explicit' : PHONE_SUGGESTIVE.test(all) ? 'suggestive' : 'sfw';
     const c = contacts.find(x => x.name === who.name) || window.smartPhone?.findContact?.(who.name);
@@ -1088,7 +1091,7 @@ async function groupPicViaCard({ picTag, aiPrompt, subjects = [], contacts = [],
         scene.frame = p.frame || '';
         scene.canvas = p.canvas || '';
         scene.poseTags = p.tags || '';
-        if (p.man && !scene.man) { scene.man = { name: 'user', base: '', male: true, user: true }; scene.men = 1; }
+        if (p.man && !scene.man) { scene.man = userMan(); scene.men = 1; }
         if (order.indexOf(p.level) > order.indexOf(scene.level)) scene.level = p.level;
         if (isSentenceModel(model)) {
             const used = new Set(String(p.tags || '').split(',').map(t => t.trim()));
@@ -1148,6 +1151,9 @@ async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw, with
     // 模型现写的衣服里的粉色换掉（用户这句话里自己点了粉色的不换）
     const picList = outfit ? m.tags : splitTags(aiPrompt);
     let tags = cleanTags((/粉/.test(said) ? picList : recolorPinkInTags(picList, who.name)).join(', '));
+    // v28-U8 当面相处的场景图：镜头是他的眼睛，不是她拍给他的照片——自拍、举着手机这类 tag 拿掉，下面配姿势时也不配自拍的
+    const meetScene = hint?.source === 'meet';
+    if (meetScene) tags = tags.split(', ').filter(t => t && !/^(selfie|mirror selfie|mirror|holding phone|phone|cellphone|smartphone|taking photo|holding camera|reflection)$/.test(t)).join(', ');
     // 黑条遮眼：tag 里写了 bar censor / pic 标签上写了 hide="bar"。这几个 tag 不进提示词，出图以后在 ComfyUI 里画上去
     const hideAttr = ((picTag.match(/\shide\s*=\s*"([^"]*)"/i) || [])[1] || '').trim();
     let wantBar = !forceSfw && (hideAttr === 'bar' || wantsEyeBar(tags));
@@ -1174,7 +1180,7 @@ async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw, with
     const castAttr = ((picTag.match(/\scast\s*=\s*"([^"]*)"/i) || [])[1] || '').trim();
     // withMan：他（黄子豪、男网友）发来的跟她在一起的照片，画面里的男人是他，不是男主
     const menN = withMan ? Math.max(1, forceSfw ? 1 : menCount(raw, castAttr)) : (forceSfw ? 0 : menCount(raw, castAttr));
-    const man = withMan && menN === 1 ? withMan : menN ? { name: 'user', base: '', male: true, user: true } : null;
+    const man = withMan && menN === 1 ? withMan : menN ? userMan() : null;
     // 脸型五官跟着她现在这张形象的种子走（没抽过形象就只按名字）
     // 形象的图在电脑上被删了、还没重画的（refs 里那一条标着 lost）：种子和脸的配法还留着，照原来的脸画
     const hasLook = !!contact?.anchor?.referenceImage || !!contact?.anchor?.refs?.[contact?.anchor?.refKey]?.lost;
@@ -1196,7 +1202,7 @@ async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw, with
         scene.frame = fixedPose.frame || '';
         scene.canvas = fixedPose.canvas || '';
         scene.poseTags = fixedPose.tags || '';
-        if (fixedPose.man && !scene.man) { scene.man = { name: 'user', base: '', male: true, user: true }; scene.men = 1; }
+        if (fixedPose.man && !scene.man) { scene.man = userMan(); scene.men = 1; }
         if (fixedPose.cast === 'mmf' || fixedPose.cast === 'mmmf') scene.men = fixedPose.cast === 'mmf' ? 2 : 3;
         // 姿势本身是露出的，尺度跟上（不然"手伸进内裤"这类 tag 里没有露骨词的，会被当成日常照、加上"衣着整齐"那句）
         const order = ['sfw', 'suggestive', 'explicit'];
@@ -1209,7 +1215,8 @@ async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw, with
     }
     // 读句子的模型：按这串 tag 去电脑上的姿势库配一段姿势的句子，剩下的 tag 跟在后面
     if (isSentenceModel(model) && tags && !scene.caption) {
-        const p0 = await poseMatch(sigPoseUrl(), { tags: menN >= 2 ? `${menN === 2 ? '2boys' : 'multiple boys'}, ${tags}` : tags, level, man: !!man });
+        const p00 = await poseMatch(sigPoseUrl(), { tags: menN >= 2 ? `${menN === 2 ? '2boys' : 'multiple boys'}, ${tags}` : tags, level, man: !!man });
+        const p0 = meetScene && p00 && /selfie|mirror/i.test(`${p00.key || ''} ${p00.tags || ''}`) ? null : p00;   // v28-U8 当面的场景图不配自拍的姿势
         const p = cross ? await crossPose(p0, picTag) : p0;
         if (p?.caption) {
             const used = new Set(String(p.tags || '').split(',').map(t => t.trim()));
@@ -1224,7 +1231,7 @@ async function phonePicViaCard({ contact, aiPrompt, picTag, hint, forceSfw, with
     const built = composeScene(scene, model);
     console.log(`[${EXT}] 手机配图 ${who.name}｜${MODEL_LABELS[model] || model}｜${level}｜衣着：${outfit || '（按 tag）'}${scene.pose ? `｜姿势：${scene.pose}` : ''}｜${tags}`);
     const bridge = trackBridge(new ComfyUIBridge({ baseUrl: await ensureComfy() }));
-    const category = ({ sms: 'sms', group: 'group', moments: 'moments', forum: 'forum', xhs: 'xhs', darkforum: 'forum', album: 'sms' })[String(hint.source || '').replace(/_(user|command)$/, '')] || 'misc';
+    const category = ({ sms: 'sms', group: 'group', moments: 'moments', forum: 'forum', xhs: 'xhs', darkforum: 'forum', album: 'sms', meet: 'meet' })[String(hint.source || '').replace(/_(user|command)$/, '')] || 'misc';
     const { imageUrl, cleanUrl } = await bridge.generate({
         model, positive: built.positive, negative: built.negative, width: built.width, height: built.height,
         steps: built.steps, cfg: built.cfg, sampler: built.sampler, scheduler: built.scheduler,
@@ -1419,7 +1426,7 @@ async function applyPose(scene, key) {
     if (p.caption) scene.caption = [p.caption, scene.caption].filter(Boolean).join(' ');
     if (p.tags) scene.scene = cleanTags(`${p.tags}, ${scene.scene || ''}`);
     // 姿势里有男人，画面就得有男人；姿势是露出的，尺度跟上
-    if (p.man && !scene.man) scene.man = { name: 'user', base: '', male: true, user: true };
+    if (p.man && !scene.man) scene.man = userMan();
     const order = ['sfw', 'suggestive', 'explicit'];
     if (order.indexOf(p.level) > order.indexOf(scene.level)) scene.level = p.level;
     return p;
@@ -1801,6 +1808,19 @@ function manOfContact(anchors, name, look = '') {
     const race = String(window.smartPhone?.findContact?.(name)?.netData?.race || '');
     return findMan(anchors, name) || (isManLook(look) ? manPerson(name, look, race ? { race } : { guess: true }) : null);
 }
+/**
+ * v28-U8 画面里的男主。手机插件给他记了形象（联系人页"我的形象"，smart-phone 的 lib/self-look.js）就照它：
+ * 长相 tag、族裔、岁数、平时那一身衣服、这个模型下定下来的那张的脸的种子——两人同框时身材、肤色、衣服跟他的形象一致。
+ * 没有（老版本手机插件）就跟原来一样：一个没有长相的男人。
+ */
+function userMan() {
+    try {
+        const u = window.smartPhone?.userLook?.();
+        if (u && String(u.base || '').trim()) return { alias: [], nude: '', outfits: {}, ...u, name: u.name || 'user', male: true, user: true };
+    } catch { /* 老版本手机插件 */ }
+    return { name: 'user', base: '', male: true, user: true };
+}
+
 /** v27-R 他的脸那一套的种子：照他联系人上这个模型下定下来的形象（没抽过就只按名字，跟他单人照一样）。 */
 function manSaltOf(contact) {
     const a = contact?.anchor;
