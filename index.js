@@ -28,7 +28,7 @@ import { matchPosePreset } from './lib/pose-presets.js';
 import { workflowTemplates } from './lib/workflows.js';
 import { loadAnchors, invalidateAnchors, findMentioned, currentBookName, setAnchorOptions } from './lib/card-anchors.js';
 import { buildSceneRequest, parseSceneReply, fallbackScene, cleanMessageText, cleanTags, cleanCaption } from './lib/scene-llm.js';
-import { composeScene, raceInfo, isAnimeTagModel } from './lib/scene-compose.js';
+import { composeScene, raceInfo, isAnimeTagModel, animeWho } from './lib/scene-compose.js';
 import { isSentenceModel, composePlainSentence, faceHiddenTags, wantsEyeBar, dropEyeBarTags, fixFaceHide, handHidden } from './lib/scene-sentence.js';
 import { recolorPinkInTags, wardrobeFor, PALETTE } from './lib/wardrobe.js';
 import { faceSig, clearBump, FACE_CLASH, refPortrait } from './lib/face-variety.js';
@@ -667,7 +667,8 @@ window.smartImageGen = {
                 ? refOutfit.split(',').map(t => t.trim()).filter(t => t && !/(?<![a-z])(hijab|headscarf|head scarf|veil|niqab|mantilla|burqa|chador)(?![a-z])/i.test(t)).join(', ')
                 : refOutfit;
             // 头像的表情按人分三种（浅笑、抿嘴笑、沉静不笑），不然一排头像全是同一个甜笑（lib/face-variety.js 的 refPortrait）
-            const refLook = cardWho ? (cardWho.male ? manRefPortrait(cardWho, { salt }) : refPortrait(cardWho, { salt, anime: isAnimeTagModel(model) })) : null;
+            // 读 tag 的动漫模型：头像表情按合进"动漫脸"那一行的长相挑（冷眼的不给咧嘴笑）
+            const refLook = cardWho ? (cardWho.male ? manRefPortrait(cardWho, { salt }) : isAnimeTagModel(model) ? refPortrait(animeWho(cardWho), { salt, anime: true }) : refPortrait(cardWho, { salt, anime: false })) : null;
             const b = cardWho
                 ? composeScene({ who: cardWho, also: null, man: null, level: 'sfw', wear: wearNoScarf, wear2: '', scene: refLook.scene, caption: refLook.caption, faceSalt: salt, faceBump: await netFaceBump(cardWho, salt) }, model)
                 : composePlainSentence({ tags: REF_SCENE, people: [anchorSdPrompt || anchorPrompt], model, level: 'sfw' });
